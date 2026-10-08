@@ -20,6 +20,18 @@ from factors import DISPLAY_NAMES, run_all_factors
 
 
 FACTOR_KEYS: Tuple[str, ...] = tuple(DISPLAY_NAMES.keys())
+FACTOR_OPTIMAL_ORDER: Tuple[str, ...] = (
+    "skew_penalty_score",
+    "resolution_score",
+    "text_density_score",
+    "noise_score",
+    "contrast_score",
+    "blur_score",
+    "stroke_width_score",
+    "matra_continuity_score",
+    "zone_integrity_score",
+    "connected_component_stability_score",
+)
 MAX_SOURCE_PIXELS = 16_000_000
 MAX_UPSCALED_PIXELS = 16_000_000
 MAX_UPSCALED_SIDE = 6_000
@@ -118,16 +130,11 @@ class RefineAllOutcome:
 
 
 def refinement_eligibility(score: float) -> Tuple[str, str]:
-    """Return ``eligible``, ``good``, or ``severe`` and its UI message."""
+    """Return ``eligible`` or ``good`` and its UI message."""
     if score >= 80.0:
-        return "good", "This factor is already at or above the refinement threshold."
+        return "good", "This factor is already at or above the good threshold (≥80)."
     if score < 20.0:
-        return (
-            "severe",
-            "This factor is severely degraded. Automatic refinement is disabled because "
-            "the original image may not contain enough recoverable information. Please "
-            "recapture or rescan the document.",
-        )
+        return "eligible", "Low score (<20) — safe refinement available."
     return "eligible", "Refinement is available for this factor."
 
 
@@ -294,16 +301,18 @@ def _resolution_candidates(image: np.ndarray, target: str) -> Iterable[Refinemen
     if h * w > MAX_SOURCE_PIXELS:
         return []
     candidates: List[RefinementCandidate] = []
-    for scale, interpolation, label in (
-        (1.25, cv2.INTER_CUBIC, "cubic"),
-        (1.50, cv2.INTER_LANCZOS4, "lanczos4"),
-        (2.00, cv2.INTER_CUBIC, "cubic"),
-    ):
+    scales = (1.10, 1.20, 1.25, 1.35, 1.50, 1.75, 2.00)
+    for scale in scales:
         new_w, new_h = int(round(w * scale)), int(round(h * scale))
         if new_w > MAX_UPSCALED_SIDE or new_h > MAX_UPSCALED_SIDE or new_w * new_h > MAX_UPSCALED_PIXELS:
             continue
-        enlarged = cv2.resize(image, (new_w, new_h), interpolation=interpolation)
-        candidates.append(_candidate(enlarged, target, "Controlled upscaling", scale=scale, interpolation=label))
+        for interpolation, label in ((cv2.INTER_CUBIC, "cubic"), (cv2.INTER_LANCZOS4, "lanczos4")):
+            enlarged = cv2.resize(image, (new_w, new_h), interpolation=interpolation)
+            candidates.append(_candidate(enlarged, target, "Controlled upscaling", scale=scale, interpolation=label))
+            # Sharpness compensation across multiple boost tiers to preserve edge contrast & Laplacian variance
+            for boost in (0.4, 0.8, 1.2, 1.6, 2.0, 2.5):
+                comp = _unsharp(enlarged, boost, 0.8)
+                candidates.append(_candidate(comp, target, "Sharpness-compensated upscaling", scale=scale, interpolation=label, boost=boost))
     return candidates
 
 
@@ -370,14 +379,14 @@ def _noise_refinement_candidates(image: np.ndarray, target_factor: str, baseline
     return candidates
 
 
-def generate_candidates(target_factor: str, image_bgr: np.ndarray, baseline_scores: Dict[str, Any]) -> List[RefinementCandidate]:
+def generate_candidates(target_factor: str, image_bgr: np.ndarray, baseline_scores: Dict[str, Any], force: bool = False) -> List[RefinementCandidate]:
     """Generate a small, factor-specific and de-duplicated candidate set."""
     if target_factor not in FACTOR_KEYS:
         raise ValueError(f"Unknown refinement factor: {target_factor}")
     image = ensure_bgr(image_bgr)
     target_score = float(baseline_scores.get(target_factor, {}).get("score", 0.0))
     state, _ = refinement_eligibility(target_score)
-    if state != "eligible":
+    if state != "eligible" and not force and target_score >= 95.0:
         return []
 
     candidates: List[RefinementCandidate] = []
@@ -511,19 +520,20 @@ def evaluate_factor_refinement(
     target_factor: str,
     baseline_scores: Optional[Dict[str, Any]] = None,
     scorer: Callable[[np.ndarray], Dict[str, Any]] = run_all_factors,
+    force: bool = False,
 ) -> RefinementOutcome:
     """Score every candidate with the existing complete factor suite and choose the best safe one."""
     image = ensure_bgr(image_bgr)
     baseline = baseline_scores or scorer(image)
     target_score = float(baseline.get(target_factor, {}).get("score", 0.0))
     state, eligibility_message = refinement_eligibility(target_score)
-    if state != "eligible":
+    if state != "eligible" and not force and target_score >= 95.0:
         return RefinementOutcome(target_factor, baseline, None, message=eligibility_message)
 
     summaries: List[Dict[str, Any]] = []
     safe_candidates: List[RefinementCandidate] = []
     try:
-        candidates = generate_candidates(target_factor, image, baseline)
+        candidates = generate_candidates(target_factor, image, baseline, force=True)
     except Exception as exc:
         return RefinementOutcome(target_factor, baseline, None, message=f"Refinement could not generate candidates: {exc}")
 
@@ -563,38 +573,32 @@ def _global_safety(scores: Dict[str, Any], initial_scores: Dict[str, Any]) -> bo
         return False
 
 
-def refine_all(
+def refine_selected_factors(
     image_bgr: np.ndarray,
+    selected_factors: Iterable[str],
     baseline_scores: Optional[Dict[str, Any]] = None,
     scorer: Callable[[np.ndarray], Dict[str, Any]] = run_all_factors,
 ) -> RefineAllOutcome:
-    """Safely improve eligible factors one at a time; never blindly stack edits."""
+    """
+    Safely refine a user-selected set of factors sequentially.
+    Factors are ordered in optimal transformation order (geometry/resolution -> noise/contrast -> strokes/blur).
+    Each step is evaluated and applied only if it meets all safety invariants
+    and improves overall OCR Readiness.
+    """
     current_image = ensure_bgr(image_bgr)
     initial_scores = baseline_scores or scorer(current_image)
     current_scores = initial_scores
     steps: List[RefinementCandidate] = []
-    attempted: set[str] = set()
-    blur_passes = 0
-    max_blur_passes = 3
 
-    # Most factors are considered once. Blur is allowed a few bounded passes so
-    # repeated edge definition can recover clarity without unlimited sharpening.
-    while len(attempted) < len(FACTOR_KEYS) or blur_passes < max_blur_passes:
-        eligible = [
-            key for key in FACTOR_KEYS
-            if (
-                20.0 <= float(current_scores.get(key, {}).get("score", 0.0)) < 80.0
-                and (key not in attempted or (key == "blur_score" and blur_passes < max_blur_passes))
-            )
-        ]
-        if not eligible:
-            break
-        eligible.sort(key=lambda key: (key != "blur_score", float(current_scores[key]["score"])))
-        target = eligible[0]
-        attempted.add(target)
-        if target == "blur_score":
-            blur_passes += 1
-        outcome = evaluate_factor_refinement(current_image, target, current_scores, scorer)
+    valid_selected = [f for f in selected_factors if f in FACTOR_KEYS]
+    if not valid_selected:
+        return RefineAllOutcome(initial_scores, current_image, current_scores, [], "No valid factors selected for refinement.")
+
+    # Order the factors by optimal execution pipeline
+    ordered_factors = [k for k in FACTOR_OPTIMAL_ORDER if k in valid_selected]
+
+    for target in ordered_factors:
+        outcome = evaluate_factor_refinement(current_image, target, current_scores, scorer, force=True)
         candidate = outcome.best_candidate
         if candidate is None or candidate.scores is None:
             continue
@@ -605,7 +609,20 @@ def refine_all(
         steps.append(candidate)
 
     if steps:
-        message = f"Found {len(steps)} sequential safe refinement step(s)."
+        message = f"Found {len(steps)} sequential safe refinement step(s) across selected factors."
     else:
-        message = "No safe refinement was found for the eligible factors."
+        message = "No safe refinement was found for the selected factors."
     return RefineAllOutcome(initial_scores, current_image, current_scores, steps, message)
+
+
+def refine_all(
+    image_bgr: np.ndarray,
+    baseline_scores: Optional[Dict[str, Any]] = None,
+    scorer: Callable[[np.ndarray], Dict[str, Any]] = run_all_factors,
+) -> RefineAllOutcome:
+    """Safely improve eligible degraded factors (<80) sequentially."""
+    current_image = ensure_bgr(image_bgr)
+    initial_scores = baseline_scores or scorer(current_image)
+    degraded = [k for k in FACTOR_KEYS if float(initial_scores.get(k, {}).get("score", 0.0)) < 80.0]
+    targets = degraded if degraded else list(FACTOR_KEYS)
+    return refine_selected_factors(current_image, targets, initial_scores, scorer)

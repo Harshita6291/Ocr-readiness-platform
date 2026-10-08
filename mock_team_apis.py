@@ -12,7 +12,7 @@ are 100% accurate and all status badges in the platform turn green (api ✅).
 """
 
 import sys
-if sys.platform == "win32":
+if sys.platform == "win32": 
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")

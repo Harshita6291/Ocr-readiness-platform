@@ -23,19 +23,19 @@ from storage import save_result, load_results, compute_correlations
 from report import generate_pdf_report, generate_batch_pdf_report
 from descriptions import get_factor_description
 from short_descriptions import get_short_description
-from api_integration import call_all_team_apis, KNOWN_ISSUES, get_current_urls
-from config_manager import load_config, save_config, build_urls, PORTS, ENDPOINTS
+from api_integration import call_all_team_apis, get_current_urls
+from config_manager import load_config, save_config, build_urls
 
 
 from refinement import (
+    FACTOR_KEYS,
     FACTOR_KEYS as REFINEMENT_FACTOR_KEYS,
     REFINEMENT_INFO,
     RefinementCandidate,
     assess_candidate,
     bgr_to_rgb,
     evaluate_factor_refinement,
-    refinement_eligibility,
-    refine_all,
+    refine_selected_factors,
     run_all_factors as refinement_local_scorer,
 )
 
@@ -597,6 +597,8 @@ def _clear_refinement_preview():
 def _reset_refinement_state():
     for key, value in _REFINEMENT_DEFAULTS.items():
         st.session_state[key] = copy.deepcopy(value)
+    st.session_state.pop("studio_multiselect", None)
+    st.session_state.pop("selected_factor_keys_state", None)
 
 
 def _copy_analysis_snapshot():
@@ -1104,30 +1106,58 @@ if "🏠 Analyse Image" in nav:
 
         st.markdown("<br>", unsafe_allow_html=True)
 
+        # ── Refinement controls ────────────────────────────
+        if st.session_state.refinement_history:
+            buf = io.BytesIO()
+            analysis_img.save(buf, format="PNG", optimize=True)
+            st.download_button(
+                "⬇️ Download Refined Image",
+                data=buf.getvalue(),
+                file_name=f"refined_{image_name.rsplit('.', 1)[0]}.png",
+                mime="image/png",
+                key="applied_refinement_download",
+                use_container_width=True,
+            )
+
+        def _format_factor_option(key):
+            sc = float(final_results.get(key, {}).get("score", 0.0))
+            stat = final_results.get(key, {}).get("status", "—")
+            return f"{DISPLAY_NAMES[key]} ({sc:.1f} - {stat})"
+
+        refineable_options = [
+            k for k in DISPLAY_NAMES.keys()
+            if float(final_results.get(k, {}).get("score", 0.0)) < 81.0
+        ]
+
+        if refineable_options:
+            selected_factor_keys = st.multiselect(
+                "Choose factors to refine:",
+                options=refineable_options,
+                default=[],
+                key=f"studio_multiselect_{st.session_state.refinement_apply_count}",
+                format_func=_format_factor_option,
+                help="Select one or more non-excellent quality factors to refine sequentially in a safe pipeline.",
+            )
+
+            n_sel = len(selected_factor_keys)
+            refine_btn_label = f"✨ Refine Selected Factors ({n_sel})" if n_sel > 0 else "✨ Refine Selected Factors"
+            if st.button(refine_btn_label, key="btn_refine_selected", type="primary", use_container_width=True, disabled=(n_sel == 0)):
+                st.session_state.refinement_request = selected_factor_keys
+                st.session_state.refinement_feedback = ""
+        else:
+            st.success("🎉 All quality factors are already in the Excellent category (≥81)! No refinement needed.")
+
+        if st.session_state.refinement_feedback:
+            msg = st.session_state.refinement_feedback
+            st.toast(f"⚠️ {msg}", icon="⚠️")
+            st.warning(f"**No Further Refinement Possible** — {msg}")
+            st.session_state.refinement_feedback = ""
+
+        st.markdown("<br>", unsafe_allow_html=True)
+
         # ── 10 factor cards ─────────────────────
         st.markdown("#### Factor Scores")
         cols = st.columns(4)
-        if st.session_state.refinement_history:
-            if st.button("↩ Revert", key="refinement_revert"):
-                snapshot = st.session_state.refinement_history.pop()
-                _restore_analysis_snapshot(snapshot)
-                st.session_state.refinement_last_applied = bool(st.session_state.refinement_history)
-                _clear_refinement_preview()
-                st.session_state.refinement_feedback = "Reverted to the immediately previous active image and analysis."
-                st.rerun()
-
-        if st.session_state.refinement_last_applied and st.session_state.analysis_img is not None:
-            img_buffer = io.BytesIO()
-            st.session_state.analysis_img.save(img_buffer, format="PNG", optimize=True)
-            st.download_button(
-                "⬇️ Download Refined Image",
-                data=img_buffer.getvalue(),
-                file_name=f"refined_{image_name.rsplit('.', 1)[0]}.png",
-                mime="image/png",
-                key="refinement_download",
-            )
-        if st.session_state.refinement_feedback:
-            st.info(st.session_state.refinement_feedback)
 
         for i, (key, display) in enumerate(DISPLAY_NAMES.items()):
             r    = final_results.get(key, {})
@@ -1151,11 +1181,10 @@ if "🏠 Analyse Image" in nav:
                 fi    = FACTOR_INFO[key]
                 ideal = fi["ideal_range"].split(".")[0]
 
-                # Clean text — remove newlines, bullets, special chars that break HTML
                 def clean_text(text, limit=150):
                     import html
                     t = text.replace("\n", " ").replace("•", "-").replace("·", "-")
-                    t = html.escape(t)   # escapes <, >, &, ", '
+                    t = html.escape(t)
                     t = t[:limit] + "…" if len(t) > limit else t
                     return t
 
@@ -1169,7 +1198,6 @@ if "🏠 Analyse Image" in nav:
                 <div class="info-row"><span class="info-label">&#127919; OCR Impact:</span> {imp}</div>
                 <div class="info-row"><span class="info-label">&#9989; Ideal Range:</span> {ideal_clean}</div>"""
 
-            # Unique checkbox ID for each card (pure CSS toggle)
             chk_id = f"chk_{key}"
 
             with cols[i % 4]:
@@ -1189,30 +1217,9 @@ if "🏠 Analyse Image" in nav:
                   <label class="toggle-arrow" for="{chk_id}">∨</label>
                 </div>""", unsafe_allow_html=True)
 
-                info_col, refine_col = st.columns(2)
-                with info_col:
-                    if st.button("ⓘ Info", key=f"refinement_info_{key}", width="stretch"):
-                        st.session_state.refinement_info_factor = key
-                eligibility, _eligibility_message = refinement_eligibility(float(sc))
-                with refine_col:
-                    if eligibility == "eligible":
-                        if st.button("✨ Refine", key=f"refinement_refine_{key}", width="stretch"):
-                            st.session_state.refinement_request = key
-                            st.session_state.refinement_feedback = ""
-                    elif eligibility == "severe":
-                        st.caption("⚠️ Auto-refinement disabled — recapture/rescan required.")
-                    else:
-                        st.caption("✓ No refinement needed")
-
         st.markdown("<br>", unsafe_allow_html=True)
 
-        info_factor = st.session_state.refinement_info_factor
-        if info_factor in DISPLAY_NAMES:
-            with st.expander(f"ⓘ {DISPLAY_NAMES[info_factor]} — scoring and refinement information", expanded=True):
-                st.markdown(_factor_info_markdown(info_factor))
-                if st.button("Close info", key="refinement_close_info"):
-                    st.session_state.refinement_info_factor = ""
-                    st.rerun()
+
 
         refinement_request = st.session_state.get("refinement_request", "")
         if refinement_request:
@@ -1221,21 +1228,23 @@ if "🏠 Analyse Image" in nav:
             baseline_results = copy.deepcopy(final_results)
             baseline_bgr = pil_to_bgr(baseline_image)
 
-            if refinement_request == "__all__":
-                with st.spinner("✨ Safely evaluating eligible factors one at a time…"):
+            if isinstance(refinement_request, (list, tuple)) or refinement_request == "__all__":
+                targets = list(FACTOR_KEYS) if refinement_request == "__all__" else list(refinement_request)
+                target_names = ", ".join(DISPLAY_NAMES.get(k, k) for k in targets[:3]) + (f" (+{len(targets)-3} more)" if len(targets) > 3 else "")
+                with st.spinner(f"✨ Safely evaluating {len(targets)} factor(s) ({target_names}) in optimal sequence…"):
                     local_baseline = refinement_local_scorer(baseline_bgr)
-                    all_outcome = refine_all(baseline_bgr, local_baseline, refinement_local_scorer)
+                    all_outcome = refine_selected_factors(baseline_bgr, targets, local_baseline, refinement_local_scorer)
 
                 if not all_outcome.steps:
-                    st.session_state.refinement_feedback = all_outcome.message
+                    st.session_state.refinement_feedback = all_outcome.message or "No safe refinement could be found for the selected factor(s). Try different factors or upload a higher-quality image."
                 else:
                     all_candidate = RefinementCandidate(
                         all_outcome.final_image,
-                        "refine_all",
-                        "Safe sequential Refine All",
-                        {"steps": len(all_outcome.steps)},
+                        "refine_multi" if len(targets) > 1 else targets[0],
+                        "Safe sequential multi-factor refinement",
+                        {"selected_factors": [DISPLAY_NAMES.get(k, k) for k in targets]},
                     )
-                    with st.spinner("Verifying the final Refine All image through the active analysis pipeline…"):
+                    with st.spinner("Verifying the multi-refined image through the active analysis pipeline…"):
                         final_candidate_scores, final_candidate_api = _score_image_with_existing_pipeline(
                             Image.fromarray(bgr_to_rgb(all_candidate.image)), use_apis
                         )
@@ -1252,69 +1261,63 @@ if "🏠 Analyse Image" in nav:
                         all_candidate.readiness_improvement > 0.0
                         and all(delta >= -5.0 for delta in all_candidate.non_target_changes.values())
                     )
+                    # Count how many selected factors actually improved in the final scored result.
+                    actually_improved = sum(
+                        1 for k in targets
+                        if round(float(final_candidate_scores.get(k, {}).get("score", 0.0)) - float(baseline_results.get(k, {}).get("score", 0.0)), 1) > 0
+                    )
                     all_candidate.safety_reason = (
-                        "Passed the final Refine All OCR Readiness and all-factor safety checks."
-                        if all_candidate.safe else "No safe refinement was found for this factor set."
+                        f"Passed safety checks: OCR Readiness improved by +{all_candidate.readiness_improvement:.1f}. "
+                        f"{actually_improved} of {len(targets)} selected factor(s) improved."
+                        if all_candidate.safe else "Sequential refinement completed, but active pipeline check did not pass safety invariants."
                     )
                     if all_candidate.safe:
                         all_steps = [
                             {
-                                "factor": DISPLAY_NAMES[step.target_factor],
-                                "method": step.method,
-                                "target_before": round(float(step.scores[step.target_factor]["score"]) - step.target_improvement, 1),
-                                "target_after": round(float(step.scores[step.target_factor]["score"]), 1),
-                                "ocr_readiness_change": step.readiness_improvement,
+                                "Factor": DISPLAY_NAMES.get(step.target_factor, step.target_factor),
+                                "Method": step.method,
+                                "Before": round(float(step.scores[step.target_factor]["score"]) - step.target_improvement, 1),
+                                "After": round(float(step.scores[step.target_factor]["score"]), 1),
+                                "Target Gain": f"+{step.target_improvement:.1f}" if step.target_improvement > 0 else f"{step.target_improvement:.1f}",
+                                "Readiness Gain": f"+{step.readiness_improvement:.1f}" if step.readiness_improvement > 0 else f"{step.readiness_improvement:.1f}",
                             }
                             for step in all_outcome.steps
                         ]
                         _store_refinement_preview(
                             all_candidate, baseline_image, baseline_results, final_candidate_api,
-                            kind="all", all_steps=all_steps,
+                            kind="multi", all_steps=all_steps,
                         )
                     else:
-                        st.session_state.refinement_feedback = "No safe refinement was found for the eligible factors."
+                        st.session_state.refinement_feedback = all_candidate.safety_reason
 
             elif refinement_request in DISPLAY_NAMES:
                 shown_score = float(baseline_results.get(refinement_request, {}).get("score", 0.0))
-                eligibility, eligibility_message = refinement_eligibility(shown_score)
-                if eligibility == "severe":
-                    st.session_state.refinement_feedback = eligibility_message
-                elif eligibility == "good":
-                    st.session_state.refinement_feedback = eligibility_message
+                with st.spinner(f"✨ Generating and scoring {DISPLAY_NAMES[refinement_request]} candidates…"):
+                    local_baseline = refinement_local_scorer(baseline_bgr)
+                    outcome = evaluate_factor_refinement(
+                        baseline_bgr, refinement_request, local_baseline, refinement_local_scorer, force=True
+                    )
+                candidate = outcome.best_candidate
+                if candidate is None:
+                    st.session_state.refinement_feedback = outcome.message or "No safe refinement candidate was found for this factor."
                 else:
-                    with st.spinner(f"✨ Generating and scoring {DISPLAY_NAMES[refinement_request]} candidates…"):
-                        # Every candidate is measured by the unmodified local 10-factor scorer.
-                        # The chosen local candidate is then verified through the currently active
-                        # app pipeline (including optional team APIs) before it can be previewed.
-                        local_baseline = refinement_local_scorer(baseline_bgr)
-                        outcome = evaluate_factor_refinement(
-                            baseline_bgr, refinement_request, local_baseline, refinement_local_scorer
+                    with st.spinner("Verifying the selected candidate through the active analysis pipeline…"):
+                        final_candidate_scores, final_candidate_api = _score_image_with_existing_pipeline(
+                            Image.fromarray(bgr_to_rgb(candidate.image)), use_apis
                         )
-                    candidate = outcome.best_candidate
-                    if candidate is None:
-                        st.session_state.refinement_feedback = outcome.message
+                    if refinement_request in ("blur_score", "resolution_score"):
+                        local_candidate_scores = candidate.scores
+                        assess_candidate(candidate, local_baseline, local_candidate_scores)
+                        candidate.scores = final_candidate_scores
                     else:
-                        with st.spinner("Verifying the selected candidate through the active analysis pipeline…"):
-                            final_candidate_scores, final_candidate_api = _score_image_with_existing_pipeline(
-                                Image.fromarray(bgr_to_rgb(candidate.image)), use_apis
-                            )
-                        if refinement_request == "blur_score":
-                            # Blur candidates are selected and safety-checked by
-                            # the local scorer. Optional team APIs may use a
-                            # different calibration and must not veto that local
-                            # image refinement.
-                            local_candidate_scores = candidate.scores
-                            assess_candidate(candidate, local_baseline, local_candidate_scores)
-                            candidate.scores = final_candidate_scores
-                        else:
-                            assess_candidate(candidate, baseline_results, final_candidate_scores)
-                        if candidate.safe:
-                            _store_refinement_preview(
-                                candidate, baseline_image, baseline_results, final_candidate_api
-                            )
-                            st.session_state.refinement_candidate_evaluated = outcome.evaluated
-                        else:
-                            st.session_state.refinement_feedback = "No safe refinement was found for this factor."
+                        assess_candidate(candidate, baseline_results, final_candidate_scores)
+                    if candidate.safe:
+                        _store_refinement_preview(
+                            candidate, baseline_image, baseline_results, final_candidate_api, kind="single"
+                        )
+                        st.session_state.refinement_candidate_evaluated = outcome.evaluated
+                    else:
+                        st.session_state.refinement_feedback = "No safe refinement was found for this factor. The image may already be optimal for this quality dimension."
 
         if st.session_state.refinement_preview_open:
             preview_image = st.session_state.refinement_candidate_img
@@ -1337,18 +1340,28 @@ if "🏠 Analyse Image" in nav:
 
             before_readiness = float(preview_baseline.get("ocr_readiness_score", 0.0))
             after_readiness = float(preview_results.get("ocr_readiness_score", 0.0))
-            target_label = DISPLAY_NAMES.get(preview_factor, "Sequential Refine All")
-            st.markdown(
-                f"**Target factor:** {target_label} &nbsp; | &nbsp; "
-                f"**Before:** {preview_baseline.get(preview_factor, {}).get('score', 'N/A')} "
-                f"&nbsp; **After:** {preview_results.get(preview_factor, {}).get('score', 'N/A')}"
-            )
+            if preview_kind in ("all", "multi"):
+                target_label = "Multi-Factor Refinement"
+                improved_factors = [
+                    k for k in REFINEMENT_FACTOR_KEYS
+                    if round(float(preview_results.get(k, {}).get("score", 0.0)) - float(preview_baseline.get(k, {}).get("score", 0.0)), 1) > 0
+                ]
+                st.markdown(
+                    f"**Refinement Type:** {target_label} &nbsp; | &nbsp; "
+                    f"**Factors Improved:** {len(improved_factors)} factor(s) improved"
+                )
+            else:
+                target_label = DISPLAY_NAMES.get(preview_factor, preview_factor)
+                st.markdown(
+                    f"**Target factor:** {target_label} &nbsp; | &nbsp; "
+                    f"**Before:** {preview_baseline.get(preview_factor, {}).get('score', 'N/A')} "
+                    f"&nbsp; **After:** {preview_results.get(preview_factor, {}).get('score', 'N/A')}"
+                )
             st.markdown(
                 f"**OCR Readiness:** {before_readiness:.1f} → {after_readiness:.1f} "
                 f"({after_readiness - before_readiness:+.1f})"
             )
-            st.markdown(f"**Method:** {st.session_state.refinement_method}")
-            st.markdown(f"**Parameters:** `{st.session_state.refinement_parameters}`")
+
             st.success(st.session_state.refinement_candidate_safety)
 
             table_rows = []
@@ -1369,26 +1382,31 @@ if "🏠 Analyse Image" in nav:
             })
             st.dataframe(pd.DataFrame(table_rows), hide_index=True, use_container_width=True)
 
-            if preview_kind == "all" and st.session_state.refinement_all_steps:
-                st.markdown("#### Sequential Refine All Steps")
-                st.dataframe(
-                    pd.DataFrame(st.session_state.refinement_all_steps),
-                    hide_index=True,
-                    use_container_width=True,
-                )
+            apply_col, download_col, cancel_col = st.columns(3)
 
-            apply_col, cancel_col = st.columns(2)
             with apply_col:
-                if st.button("✅ Apply Refinement", key="refinement_apply", type="primary", width="stretch"):
+                if st.button("✅ Apply Refinement", key="refinement_apply", type="primary", use_container_width=True):
                     with st.spinner("Applying refinement and rerunning the complete analysis pipeline…"):
                         _apply_refinement_candidate(preview_image, use_apis, image_name)
                     st.session_state.refinement_feedback = "Refinement applied and the active image was fully reanalyzed."
                     st.rerun()
+            with download_col:
+                img_buf = io.BytesIO()
+                preview_image.save(img_buf, format="PNG", optimize=True)
+                st.download_button(
+                    "⬇️ Download Refined",
+                    data=img_buf.getvalue(),
+                    file_name=f"refined_{image_name.rsplit('.', 1)[0]}.png",
+                    mime="image/png",
+                    key="refinement_preview_download",
+                    use_container_width=True,
+                )
             with cancel_col:
-                if st.button("Cancel", key="refinement_cancel", width="stretch"):
+                if st.button("Cancel", key="refinement_cancel", use_container_width=True):
                     _clear_refinement_preview()
                     st.session_state.refinement_feedback = "Refinement candidate discarded; the active analysis was unchanged."
                     st.rerun()
+
 
         # ── Tabs ─────────────────────────────────
         tab1, tab2, tab3 = st.tabs([
@@ -1433,7 +1451,7 @@ if "🏠 Analyse Image" in nav:
                     with cb:
                         st.markdown(f"<div style='text-align:center;font-size:36px;font-weight:700;color:{col};'>{sc}</div>", unsafe_allow_html=True)
                         st.progress(int(min(sc, 100)))
-                        st.markdown(f"<div style='text-align:center;font-size:12px;color:#6B7280;'>out of 100</div>", unsafe_allow_html=True)
+                        st.markdown("<div style='text-align:center;font-size:12px;color:#6B7280;'>out of 100</div>", unsafe_allow_html=True)
 
         with tab2:
             if ocr_conf is not None:
@@ -1447,32 +1465,11 @@ if "🏠 Analyse Image" in nav:
                     st.image(analysis_img, caption="Analyzed Image Region", use_container_width=True)
 
                 with col_right:
-                    st.markdown("#### 🔤 Extracted Text & Quality Analysis")
-
-                    view_mode = st.radio(
-                        "Extracted Text Display Mode",
-                        ["🎨 Word Confidence Highlighting", "📄 Plain Text"],
-                        horizontal=True,
-                    )
-
-                    if "Word Confidence" in view_mode:
-                        st.markdown("""
-                        <div style="display:flex; gap:12px; font-size:12px; margin-bottom:8px; font-weight:600;">
-                          <span style="color:#065F46; background:#D1FAE5; padding:2px 8px; border-radius:4px; border:1px solid #A7F3D0;">🟩 High (≥80%)</span>
-                          <span style="color:#92400E; background:#FEF3C7; padding:2px 8px; border-radius:4px; border:1px solid #FDE68A;">🟨 Medium (50–79%)</span>
-                          <span style="color:#991B1B; background:#FEE2E2; padding:2px 8px; border-radius:4px; border:1px solid #FCA5A5;">🟥 Low (<50%)</span>
-                        </div>
-                        """, unsafe_allow_html=True)
-
-                        w_html = generate_word_confidence_html(word_details)
-                        st.markdown(w_html, unsafe_allow_html=True)
-                        st.caption("💡 Hover over any word tag to see its exact Tesseract confidence percentage.")
-
-                    elif "Plain Text" in view_mode:
-                        if ocr_text and ocr_text.strip():
-                            st.text_area("Extracted Plain Text", ocr_text, height=280)
-                        else:
-                            st.info("ℹ️ Tesseract ran successfully, but no readable text was detected in the provided image.")
+                    st.markdown("#### 🔤 Extracted Text")
+                    if ocr_text and ocr_text.strip():
+                        st.text_area("Extracted Text", ocr_text, height=320)
+                    else:
+                        st.info("ℹ️ Tesseract ran successfully, but no readable text was detected in the provided image.")
             else:
                 st.warning(
                     "⚠️ **Tesseract OCR executable was not automatically detected on this system.**\n\n"

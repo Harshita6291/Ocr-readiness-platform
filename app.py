@@ -1222,31 +1222,6 @@ if "🏠 Analyse Image" in nav:
                   </div>
                   <label class="toggle-arrow" for="{chk_id}">∨</label>
                 </div>""", unsafe_allow_html=True)
-
-                info_col, refine_col = st.columns(2)
-                with info_col:
-                    if st.button("ⓘ Info", key=f"refinement_info_{key}", width="stretch"):
-                        st.session_state.refinement_info_factor = key
-                # CC Stability, Matra Continuity, and Zone Integrity bypass the generic 'severe' block
-                # so any score < 80 still shows the Refine button. All other factors
-                # continue to use the standard eligibility rule.
-                if key == "connected_component_stability_score":
-                    eligibility, _eligibility_message = cc_refinement_eligibility(float(sc))
-                elif key == "matra_continuity_score":
-                    eligibility, _eligibility_message = matra_refinement_eligibility(float(sc))
-                elif key == "zone_integrity_score":
-                    eligibility, _eligibility_message = zone_integrity_refinement_eligibility(float(sc))
-                else:
-                    eligibility, _eligibility_message = refinement_eligibility(float(sc))
-                with refine_col:
-                    if eligibility == "eligible":
-                        if st.button("✨ Refine", key=f"refinement_refine_{key}", width="stretch"):
-                            st.session_state.refinement_request = key
-                            st.session_state.refinement_feedback = ""
-                    elif eligibility == "severe":
-                        st.caption("⚠️ Auto-refinement disabled — recapture/rescan required.")
-                    else:
-                        st.caption("✓ No refinement needed")
         st.markdown("<br>", unsafe_allow_html=True)
 
 

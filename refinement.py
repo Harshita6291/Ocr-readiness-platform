@@ -1105,6 +1105,7 @@ def refine_selected_factors(
     current_image = ensure_bgr(image_bgr)
     initial_scores = baseline_scores or scorer(current_image)
     current_scores = initial_scores
+    steps: List[RefinementCandidate] = []
     valid_selected = [f for f in selected_factors if f in FACTOR_KEYS]
     if not valid_selected:
         return RefineAllOutcome(initial_scores, current_image, current_scores, [], "No valid factors selected for refinement.")

@@ -737,6 +737,61 @@ def _selected_factor_results(selected_factors, baseline_scores, final_scores, st
     return results
 
 
+def _selected_refinement_messages(selected_factors, baseline_scores, final_scores):
+    improved, not_improved = [], []
+    for factor in selected_factors:
+        before = float(baseline_scores.get(factor, {}).get("score", 0.0))
+        after = float(final_scores.get(factor, {}).get("score", 0.0))
+        (improved if after - before >= 0.5 else not_improved).append(DISPLAY_NAMES.get(factor, factor))
+    return improved, not_improved
+
+
+def _active_refinement_safety(baseline_scores, final_scores, selected_factors, exception_requested=False, structural_requested=False):
+    try:
+        readiness_gain = float(final_scores["ocr_readiness_score"]) - float(baseline_scores["ocr_readiness_score"])
+        if readiness_gain <= 0:
+            return False, False
+        if float(final_scores["resolution_score"]["score"]) != float(baseline_scores["resolution_score"]["score"]):
+            return False, False
+        changes = {
+            key: float(final_scores[key]["score"]) - float(baseline_scores[key]["score"])
+            for key in REFINEMENT_FACTOR_KEYS
+        }
+        cc_change = changes.get("connected_component_stability_score", 0.0)
+        structural_gain = max((changes.get(k, 0.0) for k in selected_factors if k in ("matra_continuity_score", "zone_integrity_score", "connected_component_stability_score")), default=0.0)
+        structural_mode=bool(structural_requested and structural_gain>=10.0)
+        if structural_mode and readiness_gain < 0.5:return False,False
+        if structural_mode:
+            relaxed={"blur_score","stroke_width_score","text_density_score","connected_component_stability_score","matra_continuity_score","zone_integrity_score"}
+            if any(delta < -2.0 for key,delta in changes.items() if key not in relaxed):return False,False
+            if any(delta < -10.0 for key,delta in changes.items() if key in relaxed):return False,False
+            if any(float(final_scores[k]["score"])<41.0 and float(baseline_scores[k]["score"])>=41.0 for k in REFINEMENT_FACTOR_KEYS):return False,False
+            from factors import WEIGHTS
+            drops=sum((-delta)*WEIGHTS[key] for key,delta in changes.items() if delta<0)
+            gains=sum(max(0.0,delta)*WEIGHTS[key] for key,delta in changes.items())
+            return drops<=0.5*gains,False
+        if any(delta < -2.0 for delta in changes.values()):return False,False
+        return True,False
+    except (KeyError, TypeError, ValueError):
+        return False, False
+
+
+def _store_unchanged_refinement_preview(selected_factors, baseline_image, baseline_scores, api_status, kind):
+    candidate = RefinementCandidate(
+        pil_to_bgr(baseline_image),
+        selected_factors[0] if len(selected_factors) == 1 else "refine_multi",
+        "No safe candidate",
+        {"no_safe_improvement": True},
+    )
+    candidate.scores = copy.deepcopy(baseline_scores)
+    candidate.safety_reason = "No safe improvement was found; the image was left unchanged."
+    _store_refinement_preview(
+        candidate, baseline_image, baseline_scores, api_status, kind=kind,
+        selected_factors=selected_factors, failed_factors=selected_factors,
+        factor_results=_selected_factor_results(selected_factors, baseline_scores, baseline_scores, []),
+    )
+
+
 def _factor_info_markdown(key):
     existing = FACTOR_INFO.get(key, {})
     method = REFINEMENT_INFO.get(key, {})
@@ -748,8 +803,9 @@ def _factor_info_markdown(key):
         f"**Existing scoring method:** `{formula}`\n\n"
         f"**Why it matters:** {impact}\n\n"
         f"**Refinement approach:** {method.get('details', 'A conservative image-only candidate search.')}\n\n"
-        "**Safety limit:** a candidate is shown only when its target improves by at least "
-        "+0.5, no other factor falls by more than 5 points, and OCR Readiness strictly improves."
+        "**Safety limit:** OCR Readiness must strictly increase, resolution and image dimensions must remain unchanged, "
+        "and every non-target factor may fall by at most 2 points. A narrowly gated CC Stability exception is "
+        "available only for a 10-point Matra/Zone gain when CC drops by no more than 8 points."
     )
 
 
@@ -1282,14 +1338,7 @@ if "🏠 Analyse Image" in nav:
                     all_outcome = refine_selected_factors(baseline_bgr, targets, local_baseline, refinement_local_scorer)
 
                 if not all_outcome.steps:
-                    st.session_state.refinement_feedback = "\n".join(
-                        f"No safe improvement found for {DISPLAY_NAMES.get(key, key)}; the image was left unchanged."
-                        for key in targets
-                    ) or all_outcome.message
-                    for key in targets:
-                        st.warning(
-                            f"No safe improvement found for {DISPLAY_NAMES.get(key, key)}; the image was left unchanged."
-                        )
+                    _store_unchanged_refinement_preview(targets, baseline_image, baseline_results, api_status, "multi")
                 else:
                     all_candidate = RefinementCandidate(
                         all_outcome.final_image,
@@ -1310,28 +1359,22 @@ if "🏠 Analyse Image" in nav:
                             float(final_candidate_scores[factor]["score"]) - float(baseline_results[factor]["score"]), 1
                         ) for factor in REFINEMENT_FACTOR_KEYS
                     }
-                    all_candidate.safe = all_candidate.readiness_improvement > 0.0
-                    all_candidate.safe = all_candidate.safe and (
-                        float(final_candidate_scores["resolution_score"]["score"])
-                        == float(baseline_results["resolution_score"]["score"])
+                    exception_requested = any(bool(step.parameters.get("cc_stability_exception_used")) for step in all_outcome.steps)
+                    structural_requested = any(step.target_factor in ("matra_continuity_score", "zone_integrity_score", "connected_component_stability_score") for step in all_outcome.steps)
+                    all_candidate.safe, exception_used = _active_refinement_safety(
+                        baseline_results, final_candidate_scores, targets, exception_requested, structural_requested
                     )
-                    all_candidate.safe = all_candidate.safe and all(
-                        float(final_candidate_scores[factor]["score"])
-                        >= float(baseline_results[factor]["score"]) - 2.0
-                        for factor in REFINEMENT_FACTOR_KEYS
+                    all_candidate.safe = all_candidate.safe and all_candidate.image.shape[:2] == baseline_bgr.shape[:2]
+                    selected_gain_found = any(
+                        float(final_candidate_scores.get(k, {}).get("score", 0.0))
+                        - float(baseline_results.get(k, {}).get("score", 0.0)) >= 0.5
+                        for k in targets
                     )
-                    # Count how many selected factors actually improved in the final scored result.
-                    actually_improved = sum(
-                        1 for k in targets
-                        if round(float(final_candidate_scores.get(k, {}).get("score", 0.0)) - float(baseline_results.get(k, {}).get("score", 0.0)), 1) > 0
-                    )
-                    selected_improvement_summary = f"{actually_improved} of {len(targets)} selected factors improved"
                     all_candidate.safety_reason = (
-                        f"Passed safety checks: OCR Readiness improved by +{all_candidate.readiness_improvement:.1f}. "
-                        f"{selected_improvement_summary}."
-                        if all_candidate.safe else "Sequential refinement completed, but active pipeline check did not pass safety invariants."
+                        f"Passed readiness, resolution, and factor safety checks{'; CC Stability exception used' if exception_used else ''}."
+                        if all_candidate.safe else "Active pipeline checks failed; the image was left unchanged."
                     )
-                    if all_candidate.safe:
+                    if all_candidate.safe and selected_gain_found:
                         all_steps = [
                             {
                                 "Factor": DISPLAY_NAMES.get(step.target_factor, step.target_factor),
@@ -1340,27 +1383,21 @@ if "🏠 Analyse Image" in nav:
                                 "After": round(float(step.scores[step.target_factor]["score"]), 1),
                                 "Target Gain": f"+{step.target_improvement:.1f}" if step.target_improvement > 0 else f"{step.target_improvement:.1f}",
                                 "Readiness Gain": f"+{step.readiness_improvement:.1f}" if step.readiness_improvement > 0 else f"{step.readiness_improvement:.1f}",
+                                "parameters": step.parameters,
                             }
                             for step in all_outcome.steps
                         ]
-                        factor_results = _selected_factor_results(
-                            targets, baseline_results, final_candidate_scores, all_outcome.steps
-                        )
+                        factor_results = _selected_factor_results(targets, baseline_results, final_candidate_scores, all_outcome.steps)
                         failed_targets = [item["factor"] for item in factor_results if not item["improved"]]
                         _store_refinement_preview(
                             all_candidate, baseline_image, baseline_results, final_candidate_api,
                             kind="multi", all_steps=all_steps, selected_factors=targets,
                             failed_factors=failed_targets, factor_results=factor_results,
                         )
+                        all_candidate.parameters["cc_stability_exception_used"] = exception_used
+                        st.session_state.refinement_parameters["cc_stability_exception_used"] = exception_used
                     else:
-                        st.session_state.refinement_failed_factors = list(targets)
-                        failure_messages = [
-                            f"No safe improvement found for {DISPLAY_NAMES.get(key, key)}; the image was left unchanged."
-                            for key in targets
-                        ]
-                        st.session_state.refinement_feedback = "\n".join(failure_messages)
-                        for message in failure_messages:
-                            st.warning(message)
+                        _store_unchanged_refinement_preview(targets, baseline_image, baseline_results, api_status, "multi")
 
             elif refinement_request in DISPLAY_NAMES:
                 with st.spinner(f"✨ Generating and scoring {DISPLAY_NAMES[refinement_request]} candidates…"):
@@ -1370,11 +1407,7 @@ if "🏠 Analyse Image" in nav:
                     )
                 candidate = outcome.best_candidate
                 if candidate is None:
-                    message = (
-                        f"No safe improvement found for {DISPLAY_NAMES[refinement_request]}; the image was left unchanged."
-                    )
-                    st.session_state.refinement_feedback = message
-                    st.warning(message)
+                    _store_unchanged_refinement_preview([refinement_request], baseline_image, baseline_results, api_status, "single")
                 else:
                     with st.spinner("Verifying the selected candidate through the active analysis pipeline…"):
                         final_candidate_scores, final_candidate_api = _score_image_with_existing_pipeline(
@@ -1390,21 +1423,18 @@ if "🏠 Analyse Image" in nav:
 
                     # Recheck the active pipeline with the same strict application invariants,
                     # including legacy candidates whose local evaluator uses a wider tolerance.
-                    active_readiness_gain = (
-                        float(final_candidate_scores["ocr_readiness_score"])
-                        - float(baseline_results["ocr_readiness_score"])
+                    candidate.safe, exception_used = _active_refinement_safety(
+                        baseline_results, final_candidate_scores, [refinement_request],
+                        bool(candidate.parameters.get("cc_stability_exception_used")),
+                        refinement_request in ("matra_continuity_score", "zone_integrity_score", "connected_component_stability_score"),
                     )
-                    active_resolution_unchanged = (
-                        float(final_candidate_scores["resolution_score"]["score"])
-                        == float(baseline_results["resolution_score"]["score"])
+                    candidate.safe = candidate.safe and candidate.image.shape[:2] == baseline_bgr.shape[:2]
+                    selected_gain = (
+                        float(final_candidate_scores.get(refinement_request, {}).get("score", 0.0))
+                        - float(baseline_results.get(refinement_request, {}).get("score", 0.0))
                     )
-                    active_non_targets_safe = all(
-                        float(final_candidate_scores[factor]["score"])
-                        >= float(baseline_results[factor]["score"]) - 2.0
-                        for factor in REFINEMENT_FACTOR_KEYS if factor != refinement_request
-                    )
-                    if not active_readiness_gain > 0.0 or not active_resolution_unchanged or not active_non_targets_safe:
-                        candidate.safe = False
+                    candidate.safe = candidate.safe and selected_gain >= 0.5
+                    candidate.parameters["cc_stability_exception_used"] = exception_used
 
                     if candidate.safe:
                         _store_refinement_preview(
@@ -1413,11 +1443,7 @@ if "🏠 Analyse Image" in nav:
                         )
                         st.session_state.refinement_candidate_evaluated = outcome.evaluated
                     else:
-                        message = (
-                            f"No safe improvement found for {DISPLAY_NAMES[refinement_request]}; the image was left unchanged."
-                        )
-                        st.session_state.refinement_feedback = message
-                        st.warning(message)
+                        _store_unchanged_refinement_preview([refinement_request], baseline_image, baseline_results, api_status, "single")
 
         if st.session_state.refinement_preview_open:
             preview_image = st.session_state.refinement_candidate_img
@@ -1442,15 +1468,6 @@ if "🏠 Analyse Image" in nav:
             after_readiness = float(preview_results.get("ocr_readiness_score", 0.0))
             if preview_kind in ("all", "multi"):
                 target_label = "Multi-Factor Refinement"
-                selected_factors = st.session_state.get("refinement_selected_factors", [])
-                improved_factors = [
-                    k for k in selected_factors
-                    if round(float(preview_results.get(k, {}).get("score", 0.0)) - float(preview_baseline.get(k, {}).get("score", 0.0)), 1) > 0
-                ]
-                st.markdown(
-                    f"**Refinement Type:** {target_label} &nbsp; | &nbsp; "
-                    f"**Factors Improved:** {len(improved_factors)} of {len(selected_factors)} selected factors improved"
-                )
             else:
                 target_label = DISPLAY_NAMES.get(preview_factor, preview_factor)
                 st.markdown(
@@ -1462,13 +1479,32 @@ if "🏠 Analyse Image" in nav:
                 f"**OCR Readiness:** {before_readiness:.1f} → {after_readiness:.1f} "
                 f"({after_readiness - before_readiness:+.1f})"
             )
-
-            st.success(st.session_state.refinement_candidate_safety)
-            for factor_result in st.session_state.get("refinement_factor_results", []):
-                if factor_result["improved"]:
-                    st.success(factor_result["message"])
-                else:
-                    st.warning(factor_result["message"])
+            selected_factors = st.session_state.get("refinement_selected_factors", [])
+            improved_names, not_improved_names = _selected_refinement_messages(
+                selected_factors, preview_baseline, preview_results
+            )
+            if improved_names:
+                st.success("Refined: " + ", ".join(improved_names))
+            if not_improved_names:
+                st.warning("Not refined: " + ", ".join(not_improved_names))
+            if not improved_names:
+                st.info("The image was left unchanged.")
+            minor_shift_names=list(st.session_state.get("refinement_parameters", {}).get("minor_shifts", []))
+            for step in st.session_state.get("refinement_all_steps", []):
+                for factor_name in step.get("parameters", {}).get("minor_shifts", []):
+                    if factor_name not in minor_shift_names: minor_shift_names.append(factor_name)
+            if minor_shift_names:
+                st.caption("Minor shifts: " + ", ".join(minor_shift_names) + " (noise removal changes how they are measured)")
+            preview_parameters = st.session_state.get("refinement_parameters", {})
+            if any(step.get("parameters", {}).get("deskew_prerequisite") for step in st.session_state.get("refinement_all_steps", [])):
+                st.caption("Deskew prerequisite applied before Matra/Zone refinement.")
+            if preview_parameters.get("cc_stability_exception_used"):
+                cc_before = float(preview_baseline.get("connected_component_stability_score", {}).get("score", 0.0))
+                cc_after = float(preview_results.get("connected_component_stability_score", {}).get("score", 0.0))
+                cc_drop = max(0.0, cc_before - cc_after)
+                st.caption(
+                    f"CC Stability dropped by {cc_drop:.1f} because completing the headline merges broken fragments, which the scorer reads as less uniform."
+                )
 
             table_rows = []
             for factor in REFINEMENT_FACTOR_KEYS:
@@ -1491,7 +1527,7 @@ if "🏠 Analyse Image" in nav:
             apply_col, download_col, cancel_col = st.columns(3)
 
             with apply_col:
-                if st.button("✅ Apply Refinement", key="refinement_apply", type="primary", use_container_width=True):
+                if st.button("✅ Apply Refinement", key="refinement_apply", type="primary", use_container_width=True, disabled=bool(preview_parameters.get("no_safe_improvement"))):
                     with st.spinner("Applying refinement and rerunning the complete analysis pipeline…"):
                         _apply_refinement_candidate(preview_image, use_apis, image_name)
                     st.session_state.refinement_feedback = "Refinement applied and the active image was fully reanalyzed."

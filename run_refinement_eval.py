@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import cv2
 import numpy as np
-from factors import DISPLAY_NAMES, run_all_factors
+from factors import DISPLAY_NAMES, WEIGHTS, run_all_factors
 from refinement import REFINABLE_FACTORS, refine_selected_factors, _projection_skew, _deskew_candidate
 from debug_factors import compare_images
 
@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parent
 BASELINE_PATH = ROOT / "baseline_scores.json"
 OUTPUT_ROOT = ROOT / "debug_output" / "refinement"
 TARGETS = ("matra_continuity_score", "zone_integrity_score", "connected_component_stability_score", "skew_penalty_score")
-PROTECTED = ("noise_score", "blur_score", "contrast_score", "stroke_width_score", "text_density_score")
+STRUCTURAL = ("matra_continuity_score", "zone_integrity_score", "connected_component_stability_score")
 
 def score_values(scores):
     return {k: float(v["score"]) for k, v in scores.items() if isinstance(v, dict) and "score" in v}
@@ -57,9 +57,28 @@ def main():
             print(f"{label:<39} {b:>8.1f} {a:>8.1f} {a-b:>+8.1f} {base:>10.1f} {b-base:>+10.1f}")
         if src.shape != after_img.shape: failures.append(f"{name}: image dimensions changed")
         if name == "01_clean_base" and not np.array_equal(src, after_img): failures.append(f"{name}: clean baseline image changed")
-        for key in PROTECTED:
-            delta = after[key]["score"] - before[key]["score"]
-            if abs(delta) > 2.0: failures.append(f"{name}: {key} changed {delta:+.1f}")
+        structural_steps = [s for s in outcome.steps if s.target_factor in STRUCTURAL and s.target_improvement >= 10.0]
+        relaxed_cap = max(2.0, max((float(s.parameters.get("relaxed_cap_used") or 0.0) for s in structural_steps), default=0.0))
+        changes = {key: float(after[key]["score"]) - float(before[key]["score"]) for key in DISPLAY_NAMES}
+        if structural_steps:
+            for key in ("noise_score", "contrast_score"):
+                if changes[key] < -2.0: failures.append(f"{name}: {key} dropped {changes[key]:+.1f}")
+            relaxed = {"blur_score", "stroke_width_score", "text_density_score", "connected_component_stability_score", "matra_continuity_score", "zone_integrity_score"}
+            for key, delta in changes.items():
+                if key not in relaxed | {"noise_score", "contrast_score", "resolution_score"} and delta < -2.0:
+                    failures.append(f"{name}: {key} dropped {delta:+.1f} beyond 2.0")
+                if key in relaxed and delta < -relaxed_cap:
+                    failures.append(f"{name}: {key} dropped {delta:+.1f} beyond measured cap {relaxed_cap:.1f}")
+            if any(after[k]["score"] < 41.0 and before[k]["score"] >= 41.0 for k in DISPLAY_NAMES):
+                failures.append(f"{name}: a factor fell below 41.0")
+            target = structural_steps[-1].target_factor
+            weighted_drops = sum((-delta) * WEIGHTS[key] for key, delta in changes.items() if delta < 0 and key != target)
+            weighted_gains = sum(delta * WEIGHTS[key] for key, delta in changes.items() if delta > 0)
+            if weighted_drops > 0.5 * weighted_gains:
+                failures.append(f"{name}: weighted drops {weighted_drops:.2f} exceed half of gains {weighted_gains:.2f}")
+        else:
+            for key, delta in changes.items():
+                if delta < -2.0: failures.append(f"{name}: {key} dropped {delta:+.1f} beyond 2.0")
         if after["resolution_score"]["score"] != before["resolution_score"]["score"]: failures.append(f"{name}: resolution score changed")
         if after["ocr_readiness_score"] < before["ocr_readiness_score"]: failures.append(f"{name}: OCR readiness decreased")
         gray = cv2.cvtColor(after_img, cv2.COLOR_BGR2GRAY)

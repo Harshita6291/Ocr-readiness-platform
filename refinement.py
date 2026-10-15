@@ -249,6 +249,70 @@ def _ink_to_document(ink: np.ndarray) -> np.ndarray:
     return _gray_bgr(255 - np.clip(ink, 0, 255).astype(np.uint8))
 
 
+def _identify_modifier_components(
+    ink: np.ndarray,
+    min_text_area: int = 40,
+    max_modifier_area: int = 200,
+) -> np.ndarray:
+    """Create a binary mask of pixels belonging to likely Devanagari modifier components.
+
+    Devanagari modifiers — anusvara (ं), visarga (ः), chandrabindu (ँ), nukta (़),
+    and similar diacritical marks — are small dots/circles positioned above, below,
+    or beside main text glyphs.  This helper identifies them by spatial proximity
+    so that cleanup operations can protect them from being treated as noise specks.
+
+    Returns a uint8 mask (255 = protected modifier pixel, 0 = unprotected).
+    """
+    h, w = ink.shape
+    num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(ink, connectivity=8)
+
+    # Identify main text components (large enough to be actual glyphs)
+    main_indices = []
+    for i in range(1, num_labels):
+        if stats[i, cv2.CC_STAT_AREA] >= min_text_area:
+            main_indices.append(i)
+
+    if not main_indices:
+        return np.zeros_like(ink)
+
+    modifier_mask = np.zeros_like(ink)
+
+    for i in range(1, num_labels):
+        area = stats[i, cv2.CC_STAT_AREA]
+        # Skip if it's a main glyph or too large to be a modifier
+        if area >= min_text_area or area > max_modifier_area:
+            continue
+        # Skip truly trivial noise (1–2 pixels)
+        if area < 3:
+            continue
+
+        comp_x = stats[i, cv2.CC_STAT_LEFT]
+        comp_y = stats[i, cv2.CC_STAT_TOP]
+        comp_w = stats[i, cv2.CC_STAT_WIDTH]
+        comp_h = stats[i, cv2.CC_STAT_HEIGHT]
+
+        for j in main_indices:
+            mx = stats[j, cv2.CC_STAT_LEFT]
+            my = stats[j, cv2.CC_STAT_TOP]
+            mw = stats[j, cv2.CC_STAT_WIDTH]
+            mh = stats[j, cv2.CC_STAT_HEIGHT]
+
+            # Horizontal overlap: modifier must be within the x-extent of the
+            # text glyph (with generous padding for off-centre placement).
+            h_pad = max(8, mw // 3)
+            if comp_x + comp_w < mx - h_pad or comp_x > mx + mw + h_pad:
+                continue
+
+            # Vertical proximity: above (anusvara/chandrabindu), within
+            # (visarga), or below (nukta) the main glyph bounding box.
+            v_margin = max(20, int(mh * 0.7))
+            if my - v_margin <= comp_y <= my + mh + v_margin:
+                modifier_mask[labels == i] = 255
+                break
+
+    return modifier_mask
+
+
 def _remove_one_pixel_specks(image: np.ndarray) -> np.ndarray:
     """Remove only isolated 1–2 pixel dots; legitimate modifiers are preserved."""
     ink = _binary_ink(image)
@@ -431,6 +495,10 @@ def _zone_integrity_repair(
 
     result_ink = ink.copy()
 
+    # Identify Devanagari modifier components (anusvara ं, visarga ः,
+    # chandrabindu ँ, nukta ़, etc.) so cleanup operations preserve them.
+    modifier_mask = _identify_modifier_components(ink)
+
     # Interline cleaning
     if clean_interline:
         in_band_mask = np.zeros(h, dtype=bool)
@@ -439,9 +507,13 @@ def _zone_integrity_repair(
         num_c, labels_c, stats_c, _ = cv2.connectedComponentsWithStats(result_ink, connectivity=8)
         for label_idx in range(1, num_c):
             if stats_c[label_idx, cv2.CC_STAT_AREA] < 60:
-                comp_rows = np.where(labels_c == label_idx)[0]
+                comp_pixels = (labels_c == label_idx)
+                comp_rows = np.where(comp_pixels)[0]
                 if np.all(~in_band_mask[comp_rows]):
-                    result_ink[labels_c == label_idx] = 0
+                    # Protect Devanagari modifiers (bindu/anusvara/visarga)
+                    if np.any(modifier_mask[comp_pixels]):
+                        continue
+                    result_ink[comp_pixels] = 0
 
     k_shiro = cv2.getStructuringElement(cv2.MORPH_RECT, (shiro_close, 1)) if shiro_close > 1 else None
     k_body = cv2.getStructuringElement(cv2.MORPH_RECT, (body_close, 1)) if body_close > 1 else None
@@ -462,10 +534,15 @@ def _zone_integrity_repair(
             if z_end <= z_start:
                 continue
             z_patch = result_ink[z_start:z_end, :].copy()
+            zone_modifier = modifier_mask[z_start:z_end, :]
             n, labels, stats, _ = cv2.connectedComponentsWithStats(z_patch, connectivity=8)
             for l_idx in range(1, n):
                 if stats[l_idx, cv2.CC_STAT_AREA] < max_speck_area:
-                    z_patch[labels == l_idx] = 0
+                    comp_pixels = (labels == l_idx)
+                    # Protect Devanagari modifiers (bindu/anusvara/visarga)
+                    if np.any(zone_modifier[comp_pixels]):
+                        continue
+                    z_patch[comp_pixels] = 0
             if kernel is not None and z_patch.shape[1] > 0:
                 z_patch = cv2.morphologyEx(z_patch, cv2.MORPH_CLOSE, kernel)
             result_ink[z_start:z_end, :] = z_patch
@@ -580,15 +657,19 @@ def _cc_clean_isolated_specks(
                 if np.min(dists) < dist_thresh:
                     continue
 
-            # Rule 2: Devanagari Upper Modifier / Anusvara Protection
-            is_anusvara = False
+            # Rule 2: Devanagari Modifier Protection (anusvara ं, visarga ः, nukta ़, etc.)
+            is_modifier = False
             for mbox in main_boxes:
                 mx, my, mw, mh = mbox[cv2.CC_STAT_LEFT], mbox[cv2.CC_STAT_TOP], mbox[cv2.CC_STAT_WIDTH], mbox[cv2.CC_STAT_HEIGHT]
-                if (rx + rw >= mx - 5) and (rx <= mx + mw + 5):
-                    if (my - 35 <= ry <= my + 10):
-                        is_anusvara = True
+                # Horizontal overlap with generous padding
+                if (rx + rw >= mx - 8) and (rx <= mx + mw + 8):
+                    # Vertical proximity: above (anusvara/chandrabindu), within
+                    # (visarga), or below (nukta) the main glyph
+                    v_margin = max(20, int(mh * 0.6))
+                    if (my - v_margin <= ry <= my + mh + v_margin):
+                        is_modifier = True
                         break
-            if is_anusvara:
+            if is_modifier:
                 continue
 
             cleaned_ink[labels == i] = 0
@@ -613,6 +694,7 @@ def _cc_global_speckle_removal(image: np.ndarray, max_speck_area: int = 80) -> n
     if num_labels <= 1:
         return bgr
 
+    modifier_mask = _identify_modifier_components(ink)
     cleaned_ink = ink.copy()
     specks_removed = 0
     for i in range(1, num_labels):
@@ -620,7 +702,11 @@ def _cc_global_speckle_removal(image: np.ndarray, max_speck_area: int = 80) -> n
         height = stats[i, cv2.CC_STAT_HEIGHT]
         width = stats[i, cv2.CC_STAT_WIDTH]
         if 4 <= area <= max_speck_area and height < 14 and width < 14:
-            cleaned_ink[labels == i] = 0
+            comp_pixels = (labels == i)
+            # Protect Devanagari modifiers (bindu/anusvara/visarga)
+            if np.any(modifier_mask[comp_pixels]):
+                continue
+            cleaned_ink[comp_pixels] = 0
             specks_removed += 1
 
     if specks_removed == 0:

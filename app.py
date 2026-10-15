@@ -34,11 +34,7 @@ from refinement import (
     RefinementCandidate,
     assess_candidate,
     bgr_to_rgb,
-    cc_refinement_eligibility,
     evaluate_factor_refinement,
-    matra_refinement_eligibility,
-    zone_integrity_refinement_eligibility,
-    refinement_eligibility,
     refine_selected_factors,
     refine_all,
     run_all_factors as refinement_local_scorer,
@@ -563,6 +559,9 @@ _REFINEMENT_DEFAULTS = {
     "refinement_method": "",
     "refinement_parameters": {},
     "refinement_candidate_safety": "",
+    "refinement_selected_factors": [],
+    "refinement_failed_factors": [],
+    "refinement_factor_results": [],
     "refinement_candidate_evaluated": [],
     "refinement_history": [],
     "refinement_apply_count": 0,
@@ -596,6 +595,9 @@ def _clear_refinement_preview():
     st.session_state.refinement_method = ""
     st.session_state.refinement_parameters = {}
     st.session_state.refinement_candidate_safety = ""
+    st.session_state.refinement_selected_factors = []
+    st.session_state.refinement_failed_factors = []
+    st.session_state.refinement_factor_results = []
     st.session_state.refinement_candidate_evaluated = []
     st.session_state.refinement_all_steps = []
 
@@ -677,7 +679,7 @@ def _apply_refinement_candidate(candidate_image, use_apis, image_name):
     _clear_refinement_preview()
 
 
-def _store_refinement_preview(candidate, baseline_image, baseline_results, api_status, kind="single", all_steps=None):
+def _store_refinement_preview(candidate, baseline_image, baseline_results, api_status, kind="single", all_steps=None, selected_factors=None, failed_factors=None, factor_results=None):
     candidate_rgb = bgr_to_rgb(candidate.image)
     st.session_state.refinement_preview_open = True
     st.session_state.refinement_preview_kind = kind
@@ -691,6 +693,48 @@ def _store_refinement_preview(candidate, baseline_image, baseline_results, api_s
     st.session_state.refinement_parameters = copy.deepcopy(candidate.parameters)
     st.session_state.refinement_candidate_safety = candidate.safety_reason
     st.session_state.refinement_all_steps = copy.deepcopy(all_steps or [])
+    st.session_state.refinement_selected_factors = list(selected_factors or [])
+    st.session_state.refinement_failed_factors = list(failed_factors or [])
+    st.session_state.refinement_factor_results = copy.deepcopy(factor_results or [])
+
+
+def _selected_factor_results(selected_factors, baseline_scores, final_scores, steps):
+    """Describe each selected factor by its final score change and the step that moved it."""
+    results = []
+    for factor in selected_factors:
+        before = float(baseline_scores.get(factor, {}).get("score", 0.0))
+        after = float(final_scores.get(factor, {}).get("score", 0.0))
+        delta = round(after - before, 1)
+        if delta >= 0.5:
+            best_step = None
+            best_step_delta = 0.0
+            previous_scores = baseline_scores
+            for step in steps:
+                step_scores = step.scores or {}
+                step_before = float(previous_scores.get(factor, {}).get("score", before))
+                step_after = float(step_scores.get(factor, {}).get("score", step_before))
+                step_delta = step_after - step_before
+                if step_delta > best_step_delta:
+                    best_step = step
+                    best_step_delta = step_delta
+                previous_scores = step_scores
+            if best_step is None and steps:
+                best_step = steps[-1]
+            if best_step is None:
+                via = "sequential refinement"
+            else:
+                source_name = DISPLAY_NAMES.get(best_step.target_factor, best_step.target_factor)
+                via = f"{source_name} correction ({best_step.method})"
+            message = f"{DISPLAY_NAMES.get(factor, factor)} improved by +{delta:.1f} (via {via})."
+            results.append({"factor": factor, "improved": True, "delta": delta, "message": message})
+        else:
+            results.append({
+                "factor": factor,
+                "improved": False,
+                "delta": delta,
+                "message": f"No safe improvement found for {DISPLAY_NAMES.get(factor, factor)}; the image was left unchanged for that factor.",
+            })
+    return results
 
 
 def _factor_info_markdown(key):
@@ -1130,28 +1174,25 @@ if "🏠 Analyse Image" in nav:
             stat = final_results.get(key, {}).get("status", "—")
             return f"{DISPLAY_NAMES[key]} ({sc:.1f} - {stat})"
 
-        refineable_options = [
-            k for k in DISPLAY_NAMES.keys()
-            if float(final_results.get(k, {}).get("score", 0.0)) < 81.0
-        ]
+        select_all_option = "__select_all_factors__"
+        factor_options = [select_all_option, *FACTOR_KEYS]
+        selected_factor_keys = st.multiselect(
+            "Choose factors to refine:",
+            options=factor_options,
+            default=[],
+            key=f"studio_multiselect_{st.session_state.refinement_apply_count}",
+            format_func=lambda key: "Select all" if key == select_all_option else _format_factor_option(key),
+            help="Select any scored factor to attempt safe refinement. Select all includes every factor.",
+        )
 
-        if refineable_options:
-            selected_factor_keys = st.multiselect(
-                "Choose factors to refine:",
-                options=refineable_options,
-                default=[],
-                key=f"studio_multiselect_{st.session_state.refinement_apply_count}",
-                format_func=_format_factor_option,
-                help="Select one or more non-excellent quality factors to refine sequentially in a safe pipeline.",
+        n_sel = len(FACTOR_KEYS) if select_all_option in selected_factor_keys else len(selected_factor_keys)
+        refine_btn_label = f"✨ Refine Selected Factors ({n_sel})" if n_sel > 0 else "✨ Refine Selected Factors"
+        if st.button(refine_btn_label, key="btn_refine_selected", type="primary", use_container_width=True, disabled=(n_sel == 0)):
+            st.session_state.refinement_request = (
+                list(FACTOR_KEYS) if select_all_option in selected_factor_keys
+                else selected_factor_keys
             )
-
-            n_sel = len(selected_factor_keys)
-            refine_btn_label = f"✨ Refine Selected Factors ({n_sel})" if n_sel > 0 else "✨ Refine Selected Factors"
-            if st.button(refine_btn_label, key="btn_refine_selected", type="primary", use_container_width=True, disabled=(n_sel == 0)):
-                st.session_state.refinement_request = selected_factor_keys
-                st.session_state.refinement_feedback = ""
-        else:
-            st.success("🎉 All quality factors are already in the Excellent category (≥81)! No refinement needed.")
+            st.session_state.refinement_feedback = ""
 
         if st.session_state.refinement_feedback:
             msg = st.session_state.refinement_feedback
@@ -1241,7 +1282,14 @@ if "🏠 Analyse Image" in nav:
                     all_outcome = refine_selected_factors(baseline_bgr, targets, local_baseline, refinement_local_scorer)
 
                 if not all_outcome.steps:
-                    st.session_state.refinement_feedback = all_outcome.message or "No safe refinement could be found for the selected factor(s). Try different factors or upload a higher-quality image."
+                    st.session_state.refinement_feedback = "\n".join(
+                        f"No safe improvement found for {DISPLAY_NAMES.get(key, key)}; the image was left unchanged."
+                        for key in targets
+                    ) or all_outcome.message
+                    for key in targets:
+                        st.warning(
+                            f"No safe improvement found for {DISPLAY_NAMES.get(key, key)}; the image was left unchanged."
+                        )
                 else:
                     all_candidate = RefinementCandidate(
                         all_outcome.final_image,
@@ -1262,18 +1310,25 @@ if "🏠 Analyse Image" in nav:
                             float(final_candidate_scores[factor]["score"]) - float(baseline_results[factor]["score"]), 1
                         ) for factor in REFINEMENT_FACTOR_KEYS
                     }
-                    all_candidate.safe = (
-                        all_candidate.readiness_improvement > 0.0
-                        and all(delta >= -5.0 for delta in all_candidate.non_target_changes.values())
+                    all_candidate.safe = all_candidate.readiness_improvement > 0.0
+                    all_candidate.safe = all_candidate.safe and (
+                        float(final_candidate_scores["resolution_score"]["score"])
+                        == float(baseline_results["resolution_score"]["score"])
+                    )
+                    all_candidate.safe = all_candidate.safe and all(
+                        float(final_candidate_scores[factor]["score"])
+                        >= float(baseline_results[factor]["score"]) - 2.0
+                        for factor in REFINEMENT_FACTOR_KEYS
                     )
                     # Count how many selected factors actually improved in the final scored result.
                     actually_improved = sum(
                         1 for k in targets
                         if round(float(final_candidate_scores.get(k, {}).get("score", 0.0)) - float(baseline_results.get(k, {}).get("score", 0.0)), 1) > 0
                     )
+                    selected_improvement_summary = f"{actually_improved} of {len(targets)} selected factors improved"
                     all_candidate.safety_reason = (
                         f"Passed safety checks: OCR Readiness improved by +{all_candidate.readiness_improvement:.1f}. "
-                        f"{actually_improved} of {len(targets)} selected factor(s) improved."
+                        f"{selected_improvement_summary}."
                         if all_candidate.safe else "Sequential refinement completed, but active pipeline check did not pass safety invariants."
                     )
                     if all_candidate.safe:
@@ -1288,60 +1343,81 @@ if "🏠 Analyse Image" in nav:
                             }
                             for step in all_outcome.steps
                         ]
+                        factor_results = _selected_factor_results(
+                            targets, baseline_results, final_candidate_scores, all_outcome.steps
+                        )
+                        failed_targets = [item["factor"] for item in factor_results if not item["improved"]]
                         _store_refinement_preview(
                             all_candidate, baseline_image, baseline_results, final_candidate_api,
-                            kind="multi", all_steps=all_steps,
+                            kind="multi", all_steps=all_steps, selected_factors=targets,
+                            failed_factors=failed_targets, factor_results=factor_results,
                         )
                     else:
-                        st.session_state.refinement_feedback = all_candidate.safety_reason
+                        st.session_state.refinement_failed_factors = list(targets)
+                        failure_messages = [
+                            f"No safe improvement found for {DISPLAY_NAMES.get(key, key)}; the image was left unchanged."
+                            for key in targets
+                        ]
+                        st.session_state.refinement_feedback = "\n".join(failure_messages)
+                        for message in failure_messages:
+                            st.warning(message)
 
             elif refinement_request in DISPLAY_NAMES:
-                shown_score = float(baseline_results.get(refinement_request, {}).get("score", 0.0))
-                # CC Stability, Matra Continuity, and Zone Integrity bypass the generic 'severe' block below 20.
-                if refinement_request == "connected_component_stability_score":
-                    eligibility, eligibility_message = cc_refinement_eligibility(shown_score)
-                elif refinement_request == "matra_continuity_score":
-                    eligibility, eligibility_message = matra_refinement_eligibility(shown_score)
-                elif refinement_request == "zone_integrity_score":
-                    eligibility, eligibility_message = zone_integrity_refinement_eligibility(shown_score)
+                with st.spinner(f"✨ Generating and scoring {DISPLAY_NAMES[refinement_request]} candidates…"):
+                    local_baseline = refinement_local_scorer(baseline_bgr)
+                    outcome = evaluate_factor_refinement(
+                        baseline_bgr, refinement_request, local_baseline, refinement_local_scorer, force=True
+                    )
+                candidate = outcome.best_candidate
+                if candidate is None:
+                    message = (
+                        f"No safe improvement found for {DISPLAY_NAMES[refinement_request]}; the image was left unchanged."
+                    )
+                    st.session_state.refinement_feedback = message
+                    st.warning(message)
                 else:
-                    eligibility, eligibility_message = refinement_eligibility(shown_score)
-
-                if eligibility == "severe":
-                    st.session_state.refinement_feedback = eligibility_message
-                elif eligibility == "good":
-                    st.session_state.refinement_feedback = eligibility_message
-                else:
-                    with st.spinner(f"✨ Generating and scoring {DISPLAY_NAMES[refinement_request]} candidates…"):
-                        local_baseline = refinement_local_scorer(baseline_bgr)
-                        outcome = evaluate_factor_refinement(
-                            baseline_bgr, refinement_request, local_baseline, refinement_local_scorer, force=True
+                    with st.spinner("Verifying the selected candidate through the active analysis pipeline…"):
+                        final_candidate_scores, final_candidate_api = _score_image_with_existing_pipeline(
+                            Image.fromarray(bgr_to_rgb(candidate.image)), use_apis
                         )
-                    candidate = outcome.best_candidate
-                    if candidate is None:
-                        st.session_state.refinement_feedback = outcome.message or "No safe refinement candidate was found for this factor."
+                    if refinement_request in ("blur_score", "resolution_score", "connected_component_stability_score", "matra_continuity_score", "zone_integrity_score"):
+                        # These candidates are safety-checked against the existing local scoring pipeline.
+                        local_candidate_scores = candidate.scores
+                        assess_candidate(candidate, local_baseline, local_candidate_scores)
+                        candidate.scores = final_candidate_scores
                     else:
-                        with st.spinner("Verifying the selected candidate through the active analysis pipeline…"):
-                            final_candidate_scores, final_candidate_api = _score_image_with_existing_pipeline(
-                                Image.fromarray(bgr_to_rgb(candidate.image)), use_apis
-                            )
-                        if refinement_request in ("blur_score", "resolution_score", "connected_component_stability_score", "matra_continuity_score", "zone_integrity_score"):
-                            # Candidates for these factors are selected and safety-checked
-                            # by the local scorer. Optional team APIs may use a different
-                            # calibration and must not veto that local image refinement.
-                            local_candidate_scores = candidate.scores
-                            assess_candidate(candidate, local_baseline, local_candidate_scores)
-                            candidate.scores = final_candidate_scores
-                        else:
-                            assess_candidate(candidate, baseline_results, final_candidate_scores)
+                        assess_candidate(candidate, baseline_results, final_candidate_scores)
 
-                        if candidate.safe:
-                            _store_refinement_preview(
-                                candidate, baseline_image, baseline_results, final_candidate_api, kind="single"
-                            )
-                            st.session_state.refinement_candidate_evaluated = outcome.evaluated
-                        else:
-                            st.session_state.refinement_feedback = "No safe refinement was found for this factor. The image may already be optimal for this quality dimension."
+                    # Recheck the active pipeline with the same strict application invariants,
+                    # including legacy candidates whose local evaluator uses a wider tolerance.
+                    active_readiness_gain = (
+                        float(final_candidate_scores["ocr_readiness_score"])
+                        - float(baseline_results["ocr_readiness_score"])
+                    )
+                    active_resolution_unchanged = (
+                        float(final_candidate_scores["resolution_score"]["score"])
+                        == float(baseline_results["resolution_score"]["score"])
+                    )
+                    active_non_targets_safe = all(
+                        float(final_candidate_scores[factor]["score"])
+                        >= float(baseline_results[factor]["score"]) - 2.0
+                        for factor in REFINEMENT_FACTOR_KEYS if factor != refinement_request
+                    )
+                    if not active_readiness_gain > 0.0 or not active_resolution_unchanged or not active_non_targets_safe:
+                        candidate.safe = False
+
+                    if candidate.safe:
+                        _store_refinement_preview(
+                            candidate, baseline_image, baseline_results, final_candidate_api, kind="single",
+                            selected_factors=[refinement_request],
+                        )
+                        st.session_state.refinement_candidate_evaluated = outcome.evaluated
+                    else:
+                        message = (
+                            f"No safe improvement found for {DISPLAY_NAMES[refinement_request]}; the image was left unchanged."
+                        )
+                        st.session_state.refinement_feedback = message
+                        st.warning(message)
 
         if st.session_state.refinement_preview_open:
             preview_image = st.session_state.refinement_candidate_img
@@ -1366,13 +1442,14 @@ if "🏠 Analyse Image" in nav:
             after_readiness = float(preview_results.get("ocr_readiness_score", 0.0))
             if preview_kind in ("all", "multi"):
                 target_label = "Multi-Factor Refinement"
+                selected_factors = st.session_state.get("refinement_selected_factors", [])
                 improved_factors = [
-                    k for k in REFINEMENT_FACTOR_KEYS
+                    k for k in selected_factors
                     if round(float(preview_results.get(k, {}).get("score", 0.0)) - float(preview_baseline.get(k, {}).get("score", 0.0)), 1) > 0
                 ]
                 st.markdown(
                     f"**Refinement Type:** {target_label} &nbsp; | &nbsp; "
-                    f"**Factors Improved:** {len(improved_factors)} factor(s) improved"
+                    f"**Factors Improved:** {len(improved_factors)} of {len(selected_factors)} selected factors improved"
                 )
             else:
                 target_label = DISPLAY_NAMES.get(preview_factor, preview_factor)
@@ -1387,6 +1464,11 @@ if "🏠 Analyse Image" in nav:
             )
 
             st.success(st.session_state.refinement_candidate_safety)
+            for factor_result in st.session_state.get("refinement_factor_results", []):
+                if factor_result["improved"]:
+                    st.success(factor_result["message"])
+                else:
+                    st.warning(factor_result["message"])
 
             table_rows = []
             for factor in REFINEMENT_FACTOR_KEYS:

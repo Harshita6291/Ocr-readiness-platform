@@ -152,7 +152,11 @@ def _identify_modifier_components(ink: np.ndarray, min_text_area: int = 40, max_
     if n <= 2: return protect
     area = stats[:, cv2.CC_STAT_AREA]
     main_ids = np.flatnonzero(area >= min_text_area)
-    small_ids = np.flatnonzero((area >= 3) & (area < min_text_area) & (area <= max_modifier_area))
+    # Tiny components can still be meaningful Devanagari marks (bindu/nukta),
+    # punctuation, or fragments of a halant. Keep them eligible for positional
+    # protection; the caller still removes components that have no plausible
+    # relationship to a glyph.
+    small_ids = np.flatnonzero((area >= 1) & (area < min_text_area) & (area <= max_modifier_area))
     main_ids = main_ids[main_ids != 0]; small_ids = small_ids[small_ids != 0]
     if not main_ids.size or not small_ids.size: return protect
     mb = stats[main_ids]; sb = stats[small_ids]
@@ -321,6 +325,7 @@ def _zone_integrity_repair(image: np.ndarray, max_speck_area: Optional[int] = No
     if max_speck_area is None:max_speck_area=_data_derived_speck_area_limit(stats,labels)
     major_mask=np.isin(labels,major_ids).astype(np.uint8) if major_ids.size else np.zeros_like(ink,dtype=np.uint8)
     major_distance=cv2.distanceTransform((major_mask==0).astype(np.uint8),cv2.DIST_L2,5) if major_ids.size else np.full(ink.shape,np.inf,dtype=np.float32)
+    modifier_protection=_identify_modifier_components(ink,min_text_area=40,max_modifier_area=max(200,int(max_speck_area)))
     headline_protection=np.zeros_like(ink,dtype=bool)
     if protect_headline_fragments:
         for y0,y1 in _detect_text_lines(ink):
@@ -339,6 +344,9 @@ def _zone_integrity_repair(image: np.ndarray, max_speck_area: Optional[int] = No
         cy=stats[idx,cv2.CC_STAT_TOP]+stats[idx,cv2.CC_STAT_HEIGHT]//2
         if line_band is not None and not (line_band[0] <= cy < line_band[1]):continue
         if float(major_distance[component].min())<=2.0:continue
+        # Preserve small marks in plausible glyph-relative positions, including
+        # detached bindu/nukta, commas below a line, and halant fragments.
+        if np.any(component & (modifier_protection>0)):continue
         if protect_headline_fragments and np.any(component & headline_protection):continue
         # Explicitly protect vertically aligned modifiers, even if their
         # nearest-neighbour distance falls outside the compact 2px mask.

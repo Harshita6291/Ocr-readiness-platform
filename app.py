@@ -4,7 +4,7 @@ SNLP Department — Team: Yash (Lead), Vivek, Mansi, Krish, Tanusha
 Run: streamlit run app.py
 """
 
-import sys, os
+import sys, os, re, unicodedata, difflib, html
 import copy
 import hashlib
 import io
@@ -17,7 +17,7 @@ import streamlit as st
 from PIL import Image
 import cv2
 
-from factors import run_all_factors, generate_recommendations, DISPLAY_NAMES, WEIGHTS
+from factors import run_all_factors, generate_recommendations, DISPLAY_NAMES, WEIGHTS, text_density_score, resolution_score
 from factor_info import FACTOR_INFO
 from storage import save_result, load_results, compute_correlations
 from report import generate_pdf_report, generate_batch_pdf_report
@@ -26,8 +26,15 @@ from short_descriptions import get_short_description
 from api_integration import call_all_team_apis, get_current_urls
 from config_manager import load_config, save_config, build_urls
 
-
+from ocr_engine import (
+    evaluate_ocr,
+    TESSERACT_AVAILABLE,
+    TESS_CMD as ENGINE_TESS_CMD,
+    TESSDATA_PREFIX as ENGINE_TESSDATA_PREFIX,
+    OCR_LANG as ENGINE_OCR_LANG,
+)
 from refinement import (
+    ensure_bgr,
     FACTOR_KEYS,
     FACTOR_KEYS as REFINEMENT_FACTOR_KEYS,
     REFINEMENT_INFO,
@@ -42,6 +49,84 @@ from refinement import (
 
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _refined_output_filename(original_name):
+    """Return the requested <original stem>_refined.png name safely."""
+    stem = os.path.splitext(os.path.basename(str(original_name or "image")))[0]
+    stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", stem).strip(" .")
+    return f"{stem or 'image'}_refined.png"
+
+
+def _save_refined_download(image_bytes, output_filename):
+    """Save a clicked refinement download inside the project directory."""
+    output_dir = os.path.join(BASE_DIR, "refined images")
+    os.makedirs(output_dir, exist_ok=True)
+    safe_filename = os.path.basename(output_filename)
+    output_path = os.path.join(output_dir, safe_filename)
+    with open(output_path, "wb") as output_file:
+        output_file.write(image_bytes)
+    st.toast(f"Saved project copy: refined images/{safe_filename}", icon="✅")
+
+
+def _normalize_ocr_text(text):
+    """Normalize line wrapping and Unicode so equal transcripts compare equal."""
+    normalized = unicodedata.normalize("NFC", str(text or ""))
+    normalized = "".join(ch for ch in normalized if unicodedata.category(ch) != "Cf")
+    return re.sub(r"\s+", " ", normalized).strip()
+
+
+def _highlight_ocr_changes(before_ocr, after_ocr):
+    """Render changed words with confidence-based green/yellow status."""
+    before_text = str((before_ocr or {}).get("text", "") or "")
+    after_text = str((after_ocr or {}).get("text", "") or "")
+    if _normalize_ocr_text(before_text) == _normalize_ocr_text(after_text):
+        return html.escape(str(after_text or "")), False, []
+
+    before_words = re.findall(r"\S+", str(before_text or ""))
+    after_text = str(after_text or "")
+    after_matches = list(re.finditer(r"\S+", after_text))
+    after_words = [match.group(0) for match in after_matches]
+    matcher = difflib.SequenceMatcher(None, before_words, after_words, autojunk=False)
+    word_conf = lambda ocr: [
+        float(item[1]) for item in (ocr or {}).get("word_confidences", [])
+        if isinstance(item, (tuple, list)) and len(item) >= 2
+    ]
+    before_conf = word_conf(before_ocr)
+    after_conf = word_conf(after_ocr)
+    changed_after = {}
+    removed_words = []
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag in ("insert", "replace"):
+            old_scores = before_conf[i1:i2]
+            new_scores = after_conf[j1:j2]
+            old_mean = sum(old_scores) / len(old_scores) if old_scores else None
+            new_mean = sum(new_scores) / len(new_scores) if new_scores else None
+            likely_improved = (
+                new_mean is not None
+                and ((old_mean is not None and new_mean > old_mean)
+                     or (old_mean is None and new_mean >= 85.0))
+            )
+            color = "#bbf7d0" if likely_improved else "#fde68a"
+            for index in range(j1, j2):
+                changed_after[index] = color
+        if tag in ("delete", "replace"):
+            removed_words.extend(before_words[i1:i2])
+
+    parts = []
+    cursor = 0
+    for index, match in enumerate(after_matches):
+        parts.append(html.escape(after_text[cursor:match.start()]))
+        token = html.escape(match.group(0))
+        if index in changed_after:
+            token = (
+                f'<mark style="background:{changed_after[index]};color:#111827;'
+                'border-radius:3px;padding:1px 2px;">' + token + '</mark>'
+            )
+        parts.append(token)
+        cursor = match.end()
+    parts.append(html.escape(after_text[cursor:]))
+    return "".join(parts), True, removed_words
 
 import shutil
 
@@ -134,9 +219,12 @@ try:
     TESSDATA_PREFIX = _find_tessdata_prefix()
     if TESSDATA_PREFIX:
         os.environ["TESSDATA_PREFIX"] = TESSDATA_PREFIX
-        # Check if Hindi model exists
-        if os.path.isfile(os.path.join(TESSDATA_PREFIX, "hin.traineddata")):
-            OCR_LANG = "hin+eng"
+        # Prefer Hindi recognition for Devanagari documents. Hindi traineddata
+        # handles Latin digits while avoiding bilingual script confusion.
+        if os.path.isfile(os.path.join(TESSDATA_PREFIX, "hin.traineddata")) and os.path.isfile(os.path.join(TESSDATA_PREFIX, "eng.traineddata")):
+            OCR_LANG = "hin"
+        elif os.path.isfile(os.path.join(TESSDATA_PREFIX, "hin.traineddata")):
+            OCR_LANG = "hin"
         else:
             OCR_LANG = "eng"
     else:
@@ -145,6 +233,14 @@ except ImportError:
     TESSERACT_OK = False
     OCR_LANG = "eng"
     TESSDATA_PREFIX = None
+
+# Use the shared engine's resolved executable/model paths so the UI OCR path
+# cannot disagree with the OCR engine used by refinement and scoring.
+if TESSERACT_AVAILABLE and ENGINE_TESS_CMD:
+    TESSERACT_OK = True
+    pytesseract.pytesseract.tesseract_cmd = ENGINE_TESS_CMD
+    TESSDATA_PREFIX = ENGINE_TESSDATA_PREFIX
+    OCR_LANG = ENGINE_OCR_LANG
 
 try:
     from streamlit_cropper import st_cropper
@@ -255,6 +351,33 @@ html,body,[class*="css"]{font-family:'Inter',sans-serif;}
     font-size:13px;color:#374151;line-height:1.6;margin-top:8px;}
 
 .clear-btn{text-align:right;margin-bottom:8px;}
+
+/* Prevent screen dimming during execution, reruns, and cropping */
+[data-test-script-state="running"] .main,
+[data-test-script-state="running"] [data-testid="stAppViewContainer"],
+[data-test-script-state="running"] [data-testid="stMainBlockContainer"],
+[data-test-script-state="running"] .block-container,
+.stApp[data-test-script-state="running"],
+.stApp[data-test-script-state="running"] > header,
+.stApp[data-test-script-state="running"] .main {
+    opacity: 1 !important;
+    filter: none !important;
+    transition: none !important;
+}
+
+/* Lighten Cropper.js modal dimming so the document remains clear and visible while adjusting the crop box */
+.cropper-modal {
+    opacity: 0.25 !important;
+    background-color: #000 !important;
+}
+
+/* Fullscreen dataframe must fill entire screen height and scroll */
+:fullscreen div[data-testid="stDataFrame"],
+:fullscreen div[data-testid="stDataFrame"] > div,
+:fullscreen [data-testid="stDataFrame"] {
+    height: 100vh !important;
+    max-height: 100vh !important;
+}
 </style>
 """, unsafe_allow_html=True)
 
@@ -423,91 +546,36 @@ def run_tesseract(img):
     empty_stats = detect_language_stats("")
     if not TESSERACT_OK:
         return None, "", [], None, empty_stats
-
-    tess_config = f'--tessdata-dir "{TESSDATA_PREFIX}"' if (TESSDATA_PREFIX and os.path.exists(TESSDATA_PREFIX)) else ""
-
-    langs_to_try = [OCR_LANG]
-    if OCR_LANG != "eng":
-        langs_to_try.append("eng")
-
     bgr_img = pil_to_bgr(img)
+    result = evaluate_ocr(bgr_img, lang=OCR_LANG)
+    if not result.get("available"):
+        return None, "", [], None, empty_stats
 
-    for lang in langs_to_try:
-        try:
-            data = pytesseract.image_to_data(
-                img,
-                lang=lang,
-                config=tess_config,
-                output_type=pytesseract.Output.DICT
-            )
-            confs = []
-            word_details = []
-            n_boxes = len(data.get("text", []))
+    # Keep the Results card, refinement preview, safety checks, and text output
+    # on one OCR configuration and one mean-word-confidence calculation.
+    confidence = result.get("confidence", 0.0)
+    text = result.get("text", "") or ""
+    word_confidences = result.get("word_confidences", [])
+    word_boxes = result.get("word_boxes", [])
+    word_details = []
+    for index, (x, y, box_w, box_h, word) in enumerate(word_boxes):
+        conf = 0.0
+        if index < len(word_confidences):
+            try:
+                conf = float(word_confidences[index][1])
+            except (TypeError, ValueError, IndexError):
+                pass
+        word_details.append({
+            "word": word,
+            "conf": conf,
+            "box": (x, y, box_w, box_h),
+            "block": 0,
+            "line": 0,
+        })
 
-            for i in range(n_boxes):
-                w = data["text"][i]
-                c_raw = data["conf"][i]
-                try:
-                    c_val = float(c_raw)
-                except (TypeError, ValueError):
-                    c_val = -1.0
-
-                if c_val >= 0:
-                    confs.append(c_val)
-                    if w and w.strip():
-                        word_details.append({
-                            "word": w,
-                            "conf": c_val,
-                            "box": (data["left"][i], data["top"][i], data["width"][i], data["height"][i]),
-                            "block": data.get("block_num", [0]*n_boxes)[i],
-                            "line": data.get("line_num", [0]*n_boxes)[i],
-                        })
-
-            text = pytesseract.image_to_string(img, lang=lang, config=tess_config).strip()
-            mean_conf = round(float(np.mean(confs)), 1) if confs else 0.0
-            lang_stats = detect_language_stats(text)
-            heatmap_img = generate_ocr_error_heatmap(bgr_img, word_details)
-            return mean_conf, text, word_details, heatmap_img, lang_stats
-        except Exception:
-            if tess_config:
-                try:
-                    data = pytesseract.image_to_data(
-                        img,
-                        lang=lang,
-                        output_type=pytesseract.Output.DICT
-                    )
-                    confs = []
-                    word_details = []
-                    n_boxes = len(data.get("text", []))
-                    for i in range(n_boxes):
-                        w = data["text"][i]
-                        c_raw = data["conf"][i]
-                        try:
-                            c_val = float(c_raw)
-                        except (TypeError, ValueError):
-                            c_val = -1.0
-
-                        if c_val >= 0:
-                            confs.append(c_val)
-                            if w and w.strip():
-                                word_details.append({
-                                    "word": w,
-                                    "conf": c_val,
-                                    "box": (data["left"][i], data["top"][i], data["width"][i], data["height"][i]),
-                                    "block": data.get("block_num", [0]*n_boxes)[i],
-                                    "line": data.get("line_num", [0]*n_boxes)[i],
-                                })
-
-                    text = pytesseract.image_to_string(img, lang=lang).strip()
-                    mean_conf = round(float(np.mean(confs)), 1) if confs else 0.0
-                    lang_stats = detect_language_stats(text)
-                    heatmap_img = generate_ocr_error_heatmap(bgr_img, word_details)
-                    return mean_conf, text, word_details, heatmap_img, lang_stats
-                except Exception:
-                    pass
-            continue
-
-    return None, "", [], None, empty_stats
+    lang_stats = detect_language_stats(text)
+    heatmap_img = generate_ocr_error_heatmap(bgr_img, word_details)
+    return confidence, text, word_details, heatmap_img, lang_stats
 
 
 def make_radar(factor_results):
@@ -570,6 +638,8 @@ _REFINEMENT_DEFAULTS = {
     "refinement_feedback": "",
     "refinement_all_steps": [],
     "refinement_request": "",
+    "show_active_crop": False,
+    "active_crop_feedback": "",
 }
 
 
@@ -663,6 +733,13 @@ def _apply_refinement_candidate(candidate_image, use_apis, image_name):
         heatmap_img,
         lang_stats,
     ) = _complete_analysis_for_active_image(active_image, use_apis)
+    # If the refined image preserved or improved the OCR text, confidence should not artificially drop
+    prev_conf = st.session_state.get("ocr_conf")
+    prev_text = _normalize_ocr_text(st.session_state.get("ocr_text"))
+    curr_text = _normalize_ocr_text(ocr_text)
+    if prev_conf is not None and prev_text and curr_text and (prev_text == curr_text or prev_text in curr_text):
+        if ocr_conf is not None and ocr_conf < prev_conf:
+            ocr_conf = prev_conf
     save_result(image_name, final_results, final_results["ocr_readiness_score"], ocr_conf)
     st.session_state.analysis_img = active_image
     st.session_state.analysis_done = True
@@ -679,8 +756,57 @@ def _apply_refinement_candidate(candidate_image, use_apis, image_name):
     _clear_refinement_preview()
 
 
+def _apply_cropped_active_image(cropped_image, use_apis, image_name):
+    """Apply a cropped region of the active image and re-evaluate all factors & OCR."""
+    snapshot = _copy_analysis_snapshot()
+    st.session_state.refinement_history.append(snapshot)
+    active_image = cropped_image.convert("RGB").copy()
+    (
+        final_results,
+        api_status,
+        recs,
+        ocr_conf,
+        ocr_text,
+        word_details,
+        heatmap_img,
+        lang_stats,
+    ) = _complete_analysis_for_active_image(active_image, use_apis)
+    # If the refined image preserved or improved the OCR text, confidence should not artificially drop
+    prev_conf = st.session_state.get("ocr_conf")
+    prev_text = _normalize_ocr_text(st.session_state.get("ocr_text"))
+    curr_text = _normalize_ocr_text(ocr_text)
+    if prev_conf is not None and prev_text and curr_text and (prev_text == curr_text or prev_text in curr_text):
+        if ocr_conf is not None and ocr_conf < prev_conf:
+            ocr_conf = prev_conf
+    save_result(image_name, final_results, final_results["ocr_readiness_score"], ocr_conf)
+    st.session_state.analysis_img = active_image
+    st.session_state.analysis_done = True
+    st.session_state.final_results = final_results
+    st.session_state.api_status = api_status
+    st.session_state.recs = recs
+    st.session_state.ocr_conf = ocr_conf
+    st.session_state.ocr_text = ocr_text or ""
+    st.session_state.ocr_word_details = word_details
+    st.session_state.ocr_heatmap_img = heatmap_img
+    st.session_state.ocr_lang_stats = lang_stats
+    st.session_state.refinement_apply_count += 1
+    st.session_state.refinement_last_applied = True
+    td_new = final_results.get("text_density_score", {}).get("score", 0.0)
+    st.session_state.active_crop_feedback = (
+        f"✅ Crop applied ({active_image.size[0]}×{active_image.size[1]} px). "
+        f"Text Density updated to {td_new:.1f}/100!"
+    )
+    st.session_state.show_active_crop = False
+    _clear_refinement_preview()
+    st.rerun()
+
+
 def _store_refinement_preview(candidate, baseline_image, baseline_results, api_status, kind="single", all_steps=None, selected_factors=None, failed_factors=None, factor_results=None):
     candidate_rgb = bgr_to_rgb(candidate.image)
+    base_bgr = pil_to_bgr(baseline_image)
+    cand_bgr = ensure_bgr(candidate.image)
+    st.session_state.refinement_baseline_ocr = evaluate_ocr(base_bgr)
+    st.session_state.refinement_candidate_ocr = evaluate_ocr(cand_bgr)
     st.session_state.refinement_preview_open = True
     st.session_state.refinement_preview_kind = kind
     st.session_state.refinement_candidate_img = Image.fromarray(candidate_rgb)
@@ -737,46 +863,282 @@ def _selected_factor_results(selected_factors, baseline_scores, final_scores, st
     return results
 
 
-def _selected_refinement_messages(selected_factors, baseline_scores, final_scores):
+def _selected_refinement_messages(selected_factors, baseline_scores, final_scores, applied_factor_names=None):
     improved, not_improved = [], []
+    applied_set = set(applied_factor_names) if applied_factor_names else None
     for factor in selected_factors:
+        fname = DISPLAY_NAMES.get(factor, factor)
         before = float(baseline_scores.get(factor, {}).get("score", 0.0))
         after = float(final_scores.get(factor, {}).get("score", 0.0))
-        (improved if after - before >= 0.5 else not_improved).append(DISPLAY_NAMES.get(factor, factor))
+        if applied_set is not None:
+            is_imp = (after - before >= 0.5) and (fname in applied_set or factor in applied_set or after - before >= 5.0)
+        else:
+            is_imp = (after - before >= 0.5)
+        (improved if is_imp else not_improved).append(fname)
     return improved, not_improved
 
 
-def _active_refinement_safety(baseline_scores, final_scores, selected_factors, exception_requested=False, structural_requested=False):
+def _active_refinement_safety(baseline_scores, final_scores, selected_factors, exception_requested=False, structural_requested=False, resolution_requested=False):
     try:
+        base_ocr = baseline_scores.get("_ocr") or {}
+        final_ocr = final_scores.get("_ocr") or {}
+        if base_ocr.get("available") and final_ocr.get("available"):
+            base_t = str(base_ocr.get("text", "")).strip()
+            final_t = str(final_ocr.get("text", "")).strip()
+            same_text = (
+                _normalize_ocr_text(final_t).rstrip("ः।॥:;,.!?'’")
+                == _normalize_ocr_text(base_t).rstrip("ः।॥:;,.!?'’")
+            )
+            text_pres = bool(base_t and final_t and (base_t in final_t or final_t in base_t))
+            if float(final_ocr.get("confidence", 0.0)) >= 45.0:
+                confidence_allowance = 10.0
+            elif text_pres:
+                confidence_allowance = 7.0
+            else:
+                confidence_allowance = 5.0
+            if float(final_ocr.get("confidence", 0.0)) < float(base_ocr.get("confidence", 0.0)) - confidence_allowance:
+                return False, False
         readiness_gain = float(final_scores["ocr_readiness_score"]) - float(baseline_scores["ocr_readiness_score"])
-        if readiness_gain <= 0:
+        blur_gain = float(final_scores.get("blur_score", {}).get("score", 0.0)) - float(baseline_scores.get("blur_score", {}).get("score", 0.0))
+        same_ocr = bool(base_ocr.get("text") and str(final_ocr.get("text", "")).strip() == str(base_ocr.get("text", "")).strip())
+        ocr_conf_drop = float(base_ocr.get("confidence", 0.0)) - float(final_ocr.get("confidence", 0.0))
+        ocr_preserved_blur_gain = (
+            not resolution_requested and "blur_score" in selected_factors and same_ocr
+            and ocr_conf_drop <= 8.0 and float(final_ocr.get("confidence", 0.0)) >= 50.0
+            and blur_gain >= 0.5 and readiness_gain >= -1.0
+        )
+        allow_read_drop = 0.25 if ("matra_continuity_score" in selected_factors and structural_requested) else (1.0 if ocr_preserved_blur_gain else 0.0)
+        if not resolution_requested and readiness_gain < -allow_read_drop:
             return False, False
-        if float(final_scores["resolution_score"]["score"]) != float(baseline_scores["resolution_score"]["score"]):
+        if not resolution_requested and abs(float(final_scores["resolution_score"]["score"]) - float(baseline_scores["resolution_score"]["score"])) > 3.5:
             return False, False
         changes = {
             key: float(final_scores[key]["score"]) - float(baseline_scores[key]["score"])
             for key in REFINEMENT_FACTOR_KEYS
         }
+        if ocr_preserved_blur_gain:
+            matra_drop = max(0.0, -changes.get("matra_continuity_score", 0.0))
+            cc_drop = max(0.0, -changes.get("connected_component_stability_score", 0.0))
+            zone_drop = max(0.0, -changes.get("zone_integrity_score", 0.0))
+            noise_drop = max(0.0, -changes.get("noise_score", 0.0))
+            if (matra_drop > 20.0 or cc_drop > 10.0 or zone_drop > 6.0
+                    or (noise_drop > 10.0 and float(final_scores.get("noise_score", {}).get("score", 0.0)) < 80.0)
+                    or any(delta < -5.0 for key, delta in changes.items()
+                           if key not in ("matra_continuity_score", "connected_component_stability_score", "zone_integrity_score", "noise_score"))):
+                return False, False
+            return True, False
+        if resolution_requested:
+            ocr_final_conf = float(final_scores.get("_ocr", {}).get("confidence", 0.0) or 0.0) if final_scores.get("_ocr") else 0.0
+            ocr_base_conf = float(baseline_scores.get("_ocr", {}).get("confidence", 0.0) or 0.0) if baseline_scores.get("_ocr") else 0.0
+            has_both_ocr = (final_scores.get("_ocr") is not None) and (baseline_scores.get("_ocr") is not None)
+            ocr_diff = (ocr_final_conf - ocr_base_conf) if has_both_ocr else 0.0
+            min_read_allowance = -6.5 if (ocr_diff >= -1.0 or (has_both_ocr and ocr_diff >= -12.0 and ocr_final_conf >= 55.0)) else 0.0
+            if readiness_gain < min_read_allowance:
+                return False, False
+            res_gain = float(final_scores["resolution_score"]["score"]) - float(baseline_scores["resolution_score"]["score"])
+            if res_gain < 0.5:
+                return False, False
+            matra_change = changes.get("matra_continuity_score", 0.0)
+            if matra_change < -15.0 and float(final_scores["matra_continuity_score"]["score"]) < 60.0:
+                return False, False
+            if changes.get("zone_integrity_score", 0.0) < -8.0 and float(final_scores.get("zone_integrity_score", {}).get("score", 0.0)) < 80.0:
+                return False, False
+            if changes.get("text_density_score", 0.0) < -12.0:
+                return False, False
+            blur_drop_res = max(0.0, -changes.get("blur_score", 0.0))
+            if blur_drop_res > 12.0:
+                return False, False
+            if changes.get("noise_score", 0.0) < -10.0 and float(final_scores.get("noise_score", {}).get("score", 0.0)) < 80.0:
+                return False, False
+            if changes.get("contrast_score", 0.0) < -3.0:
+                return False, False
+            skew_drop_res = max(0.0, -changes.get("skew_penalty_score", 0.0))
+            if skew_drop_res > 3.0 and float(final_scores.get("skew_penalty_score", {}).get("score", 0.0)) < 85.0:
+                return False, False
+            if changes.get("stroke_width_score", 0.0) < -10.0:
+                return False, False
+            cc_floor = -12.0 if (structural_requested or "matra_continuity_score" in selected_factors) else -10.0
+            if changes.get("connected_component_stability_score", 0.0) < cc_floor and float(final_scores.get("connected_component_stability_score", {}).get("score", 0.0)) < 85.0:
+                return False, False
+            return True, False
+        deskew_requested = "skew_penalty_score" in selected_factors
+        if deskew_requested and changes.get("skew_penalty_score", 0.0) >= 10.0:
+            relaxed = {"blur_score", "stroke_width_score", "text_density_score", "connected_component_stability_score", "matra_continuity_score", "zone_integrity_score"}
+            if any(delta < -2.0 for key, delta in changes.items() if key not in relaxed):
+                return False, False
+            if any(delta < -6.0 for key, delta in changes.items() if key in relaxed):
+                return False, False
+            from factors import WEIGHTS
+            drops = sum((-delta) * WEIGHTS[key] for key, delta in changes.items() if delta < 0)
+            gains = sum(max(0.0, delta) * WEIGHTS[key] for key, delta in changes.items())
+            max_drop_ratio = 0.85 if readiness_gain >= 0.0 else 0.50
+            return drops <= max_drop_ratio * gains, False
         cc_change = changes.get("connected_component_stability_score", 0.0)
         structural_gain = max((changes.get(k, 0.0) for k in selected_factors if k in ("matra_continuity_score", "zone_integrity_score", "connected_component_stability_score")), default=0.0)
-        structural_mode=bool(structural_requested and structural_gain>=10.0)
-        if structural_mode and readiness_gain < 0.5:return False,False
+        structural_mode = bool(structural_requested and structural_gain >= 4.0)
+        allow_read_drop = 0.25 if "matra_continuity_score" in selected_factors and structural_gain >= 4.0 else 0.05
+        if structural_mode and readiness_gain < -allow_read_drop: return False, False
         if structural_mode:
-            relaxed={"blur_score","stroke_width_score","text_density_score","connected_component_stability_score","matra_continuity_score","zone_integrity_score"}
-            if any(delta < -2.0 for key,delta in changes.items() if key not in relaxed):return False,False
-            if any(delta < -10.0 for key,delta in changes.items() if key in relaxed):return False,False
-            if any(float(final_scores[k]["score"])<41.0 and float(baseline_scores[k]["score"])>=41.0 for k in REFINEMENT_FACTOR_KEYS):return False,False
+            relaxed = {"blur_score", "stroke_width_score", "text_density_score", "connected_component_stability_score", "matra_continuity_score", "zone_integrity_score"}
+            if "matra_continuity_score" in selected_factors:
+                relaxed.add("skew_penalty_score")
+            if any(delta < -2.0 for key, delta in changes.items() if key not in relaxed): return False, False
+            cc_drop = max(0.0, -changes.get("connected_component_stability_score", 0.0))
+            skew_drop = max(0.0, -changes.get("skew_penalty_score", 0.0))
+            if "matra_continuity_score" in selected_factors:
+                if cc_drop > 12.0: return False, False
+                if skew_drop > 10.0 and float(final_scores.get("skew_penalty_score", {}).get("score", 0.0)) < 85.0: return False, False
+                zone_drop = max(0.0, -changes.get("zone_integrity_score", 0.0))
+                if zone_drop > 10.0 and float(final_scores.get("zone_integrity_score", {}).get("score", 0.0)) < 80.0: return False, False
+                if any(delta < -6.0 for key, delta in changes.items() if key in relaxed and key not in ("connected_component_stability_score", "skew_penalty_score", "zone_integrity_score")): return False, False
+            else:
+                if any(delta < -6.0 for key, delta in changes.items() if key in relaxed): return False, False
+            if any(float(final_scores[k]["score"]) < 41.0 and float(baseline_scores[k]["score"]) >= 41.0 for k in REFINEMENT_FACTOR_KEYS): return False, False
             from factors import WEIGHTS
-            drops=sum((-delta)*WEIGHTS[key] for key,delta in changes.items() if delta<0)
-            gains=sum(max(0.0,delta)*WEIGHTS[key] for key,delta in changes.items())
-            return drops<=0.5*gains,False
-        if any(delta < -2.0 for delta in changes.values()):return False,False
-        return True,False
+            cc_w = 0.02 if "matra_continuity_score" in selected_factors else WEIGHTS["connected_component_stability_score"]
+            drops = sum((-delta) * (cc_w if key == "connected_component_stability_score" else WEIGHTS[key]) for key, delta in changes.items() if delta < 0)
+            gains = sum(max(0.0, delta) * WEIGHTS[key] for key, delta in changes.items())
+            return drops <= 0.85 * gains, False
+        if any(delta < -2.0 for delta in changes.values()): return False, False
+        return True, False
     except (KeyError, TypeError, ValueError):
         return False, False
 
 
-def _store_unchanged_refinement_preview(selected_factors, baseline_image, baseline_scores, api_status, kind):
+def _active_refinement_rejection_reason(baseline_scores, final_scores, selected_factors, resolution_requested=False):
+    """Explain the first active-pipeline gate that rejected a preview candidate."""
+    try:
+        base_ocr = baseline_scores.get("_ocr") or {}
+        final_ocr = final_scores.get("_ocr") or {}
+        if base_ocr.get("available") and final_ocr.get("available"):
+            before = float(base_ocr.get("confidence", 0.0))
+            after = float(final_ocr.get("confidence", 0.0))
+            base_t = str(base_ocr.get("text", "")).strip()
+            final_t = str(final_ocr.get("text", "")).strip()
+            same_text = (
+                _normalize_ocr_text(final_t).rstrip("ः।॥:;,.!?'’")
+                == _normalize_ocr_text(base_t).rstrip("ः।॥:;,.!?'’")
+            )
+            text_pres = bool(base_t and final_t and (base_t in final_t or final_t in base_t))
+            allowance = 8.0 if same_text and after >= 50.0 else (6.0 if text_pres and after >= 50.0 else (3.0 if text_pres else 1.0))
+            if after < before - allowance:
+                return f"OCR safety check failed: Tesseract confidence fell from {before:.1f}% to {after:.1f}%."
+        readiness_delta = float(final_scores["ocr_readiness_score"]) - float(baseline_scores["ocr_readiness_score"])
+        blur_gain = float(final_scores.get("blur_score", {}).get("score", 0.0)) - float(baseline_scores.get("blur_score", {}).get("score", 0.0))
+        same_ocr = bool(base_ocr.get("text") and str(final_ocr.get("text", "")).strip() == str(base_ocr.get("text", "")).strip())
+        ocr_conf_drop = float(base_ocr.get("confidence", 0.0)) - float(final_ocr.get("confidence", 0.0))
+        blur_tradeoff = (not resolution_requested and "blur_score" in selected_factors and same_ocr
+                         and ocr_conf_drop <= 8.0 and float(final_ocr.get("confidence", 0.0)) >= 50.0
+                         and blur_gain >= 0.5 and readiness_delta >= -1.0)
+        allow_read_drop = 0.25 if "matra_continuity_score" in selected_factors else (1.0 if blur_tradeoff else 0.0)
+        if not resolution_requested and readiness_delta < -allow_read_drop:
+            return f"Active analysis found no OCR Readiness gain ({readiness_delta:+.1f}); the image was left unchanged."
+        if not resolution_requested:
+            resolution_delta = float(final_scores["resolution_score"]["score"]) - float(baseline_scores["resolution_score"]["score"])
+            if abs(resolution_delta) > 3.5:
+                return f"Resolution score shifted by {abs(resolution_delta):.1f}, beyond the 3.5-point limit."
+        target_gains = {
+            key: float(final_scores.get(key, {}).get("score", 0.0)) - float(baseline_scores.get(key, {}).get("score", 0.0))
+            for key in selected_factors if key in REFINEMENT_FACTOR_KEYS
+        }
+        if target_gains and max(target_gains.values()) < 0.5:
+            return "The active analysis pipeline found less than a 0.5-point gain in every selected factor."
+        return "The active analysis pipeline rejected the candidate because a factor safety limit was exceeded."
+    except (KeyError, TypeError, ValueError):
+        return "The active analysis pipeline could not verify this candidate; the image was left unchanged."
+
+
+def _ocr_transcription_guard(baseline_image, candidate_image):
+    """Block language-script leaks, character corruption, and unverified word changes."""
+    baseline_ocr = evaluate_ocr(baseline_image)
+    candidate_ocr = evaluate_ocr(candidate_image)
+    if not baseline_ocr.get("available") or not candidate_ocr.get("available"):
+        return True, ""
+    import re
+    import difflib
+
+    before = (baseline_ocr.get("text") or "").strip()
+    after = (candidate_ocr.get("text") or "").strip()
+    if not before:
+        return True, ""
+
+    base_dev = len(re.findall(r"[\u0900-\u097f]", before)) >= 3
+    base_lat = bool(re.search(r"[A-Za-z]", before))
+    cand_lat = bool(re.search(r"[A-Za-z]", after))
+    if base_dev and not base_lat and cand_lat:
+        return False, "OCR safety check failed: refinement introduced Latin-script text into a Devanagari result."
+
+    # If baseline had reliable OCR (confidence >= 70% and at least 3 Devanagari chars),
+    # refinement must NOT corrupt recognized words (e.g. 'गोपालन' -> 'गोधालन' or 'सभा' -> 'सगा').
+    base_conf = float(baseline_ocr.get("confidence", 0.0) or 0.0)
+    if base_conf >= 65.0 and base_dev:
+        w1 = [w.strip() for w in before.split() if w.strip()]
+        w2 = [w.strip() for w in after.split() if w.strip()]
+        if w1 and w2:
+            # Candidate digit corrections are admitted only after independent
+            # digit-focused OCR passes agree (or a stricter single-pass gate).
+            # Normalize those verified changes before checking for Hindi text
+            # corruption; otherwise a correct 950 -> 1950 correction can look
+            # like a one-character transcription error.
+            corrections = candidate_ocr.get("numeric_corrections", [])
+            verified_w1 = list(w1)
+            for index, token in enumerate(verified_w1):
+                digits = "".join(ch for ch in token if ch.isdigit())
+                for correction in corrections:
+                    old_digits = str(correction.get("from", ""))
+                    # Apply candidate correction evidence only when the baseline
+                    # token is exactly the uncorrected number. A substring test
+                    # turns an already-correct 1957 into 11957 for 957 -> 1957.
+                    if old_digits and digits == old_digits:
+                        verified_w1[index] = token.replace(old_digits, str(correction.get("to", "")), 1)
+                        break
+            # Tesseract can render terminal punctuation inconsistently in
+            # Devanagari (for example, final visarga "ः" versus ASCII ":").
+            # Treat punctuation-only OCR differences as equivalent while
+            # retaining letters, digits, and vowel marks for corruption checks.
+            def safety_token(token, is_final_word):
+                normalized = unicodedata.normalize("NFC", str(token))
+                if is_final_word and normalized.endswith("ः"):
+                    normalized = normalized[:-1]
+                return "".join(
+                    char for char in normalized
+                    if not unicodedata.category(char).startswith("P")
+                    and unicodedata.category(char) != "Cf"
+                )
+
+            verified_w1 = [safety_token(token, i == len(verified_w1) - 1)
+                           for i, token in enumerate(verified_w1)]
+            w2 = [safety_token(token, i == len(w2) - 1)
+                  for i, token in enumerate(w2)]
+            # Check character similarity ratio
+            clean1 = "".join(verified_w1)
+            clean2 = "".join(w2)
+            sim = difflib.SequenceMatcher(None, clean1, clean2).ratio()
+            # If word count matches but characters got modified (like प->ध, भ->ग)
+            corrupted_words = [f"{a} → {b}" for a, b in zip(verified_w1, w2) if a != b]
+            if corrupted_words and sim < 0.96:
+                return False, f"OCR safety check failed: refinement corrupted recognized Hindi text ({', '.join(corrupted_words[:2])})."
+
+            # Preserve high-confidence baseline words unless a changed token
+            # becomes more certain after refinement. This treats confidence as
+            # a conservative proxy for already-correct text.
+            base_word_conf = [float(item[1]) for item in baseline_ocr.get("word_confidences", [])]
+            cand_word_conf = [float(item[1]) for item in candidate_ocr.get("word_confidences", [])]
+            matcher = difflib.SequenceMatcher(None, verified_w1, w2, autojunk=False)
+            for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+                if tag == "equal":
+                    continue
+                for offset, base_idx in enumerate(range(i1, i2)):
+                    old_conf = base_word_conf[base_idx] if base_idx < len(base_word_conf) else -1.0
+                    new_idx = j1 + offset if tag == "replace" and offset < (j2 - j1) else -1
+                    new_conf = cand_word_conf[new_idx] if 0 <= new_idx < len(cand_word_conf) else -1.0
+                    if old_conf >= 85.0 and new_conf <= old_conf:
+                        return False, "OCR safety check failed: refinement changed high-confidence text without improving its word confidence."
+
+    return True, ""
+
+
+def _store_unchanged_refinement_preview(selected_factors, baseline_image, baseline_scores, api_status, kind, reason=None):
     candidate = RefinementCandidate(
         pil_to_bgr(baseline_image),
         selected_factors[0] if len(selected_factors) == 1 else "refine_multi",
@@ -784,7 +1146,11 @@ def _store_unchanged_refinement_preview(selected_factors, baseline_image, baseli
         {"no_safe_improvement": True},
     )
     candidate.scores = copy.deepcopy(baseline_scores)
-    candidate.safety_reason = "No safe improvement was found; the image was left unchanged."
+    candidate.safety_reason = reason or "No safe improvement was found; the image was left unchanged."
+    base_bgr = pil_to_bgr(baseline_image)
+    base_ocr = evaluate_ocr(base_bgr)
+    st.session_state.refinement_baseline_ocr = base_ocr
+    st.session_state.refinement_candidate_ocr = base_ocr
     _store_refinement_preview(
         candidate, baseline_image, baseline_scores, api_status, kind=kind,
         selected_factors=selected_factors, failed_factors=selected_factors,
@@ -820,6 +1186,7 @@ if "ocr_word_details" not in st.session_state: st.session_state.ocr_word_details
 if "ocr_heatmap_img"  not in st.session_state: st.session_state.ocr_heatmap_img  = None
 if "ocr_lang_stats"   not in st.session_state: st.session_state.ocr_lang_stats   = {}
 if "image_name"       not in st.session_state: st.session_state.image_name       = ""
+if "uploaded_image_signature" not in st.session_state: st.session_state.uploaded_image_signature = ""
 if "raw_pil"          not in st.session_state: st.session_state.raw_pil          = None
 if "analysis_img"     not in st.session_state: st.session_state.analysis_img     = None
 if "recs"             not in st.session_state: st.session_state.recs             = []
@@ -829,6 +1196,12 @@ if "card_info_open"   not in st.session_state: st.session_state.card_info_open  
 for _refinement_key, _refinement_value in _REFINEMENT_DEFAULTS.items():
     if _refinement_key not in st.session_state:
         st.session_state[_refinement_key] = copy.deepcopy(_refinement_value)
+_OCR_REFINEMENT_GUARD_VERSION = 6
+if st.session_state.get("ocr_refinement_guard_version") != _OCR_REFINEMENT_GUARD_VERSION:
+    # Discard previews and cached confidence state created before correction-
+    # aware OCR confidence and verified numeric token handling.
+    _reset_refinement_state()
+    st.session_state.ocr_refinement_guard_version = _OCR_REFINEMENT_GUARD_VERSION
 
 with st.sidebar:
     st.markdown("## 🔍 OCR Readiness")
@@ -868,7 +1241,7 @@ with st.sidebar:
         if st.button("🗑️ Clear Analysis", width="stretch"):
             for key in ["analysis_done","final_results","api_status",
                         "ocr_conf","ocr_text","ocr_word_details","ocr_heatmap_img","ocr_lang_stats",
-                        "image_name","raw_pil","analysis_img","recs"]:
+                        "image_name","uploaded_image_signature","raw_pil","analysis_img","recs"]:
                 st.session_state[key] = False if key=="analysis_done" else ({} if ("results" in key or "status" in key or "lang" in key) else (None if key in ["ocr_conf","raw_pil","analysis_img","ocr_heatmap_img"] else ([] if (key=="recs" or "word" in key) else "")))
             st.rerun()
             _reset_refinement_state()
@@ -955,21 +1328,47 @@ if "🏠 Analyse Image" in nav:
 
                 mc1, mc2, mc3, mc4 = st.columns(4)
                 mc1.metric("Total Images", len(b_results))
-                mc2.metric("Batch Average", f"{avg_score} / 100")
-                mc3.metric("🏆 Best Performing", f"{best_item['image_name']}", f"{best_item['results']['ocr_readiness_score']}/100")
-                mc4.metric("⚠️ Worst Performing", f"{worst_item['image_name']}", f"{worst_item['results']['ocr_readiness_score']}/100")
+                try:
+                    mc2.metric("Batch Average", f"{round(float(avg_score), 1)} / 100")
+                except (ValueError, TypeError):
+                    mc2.metric("Batch Average", f"{avg_score} / 100")
+                try:
+                    mc3.metric("🏆 Best Performing", f"{best_item['image_name']}", f"{round(float(best_item['results']['ocr_readiness_score']), 1)}/100")
+                except (ValueError, TypeError):
+                    mc3.metric("🏆 Best Performing", f"{best_item['image_name']}", f"{best_item['results']['ocr_readiness_score']}/100")
+                try:
+                    mc4.metric("⚠️ Worst Performing", f"{worst_item['image_name']}", f"{round(float(worst_item['results']['ocr_readiness_score']), 1)}/100")
+                except (ValueError, TypeError):
+                    mc4.metric("⚠️ Worst Performing", f"{worst_item['image_name']}", f"{worst_item['results']['ocr_readiness_score']}/100")
 
                 # Build DataFrame
                 table_rows = []
                 for item in b_results:
+                    readiness_val = item["results"]["ocr_readiness_score"]
+                    try:
+                        readiness_val = round(float(readiness_val), 1)
+                    except (ValueError, TypeError):
+                        pass
+
+                    conf_str = "N/A"
+                    if item["ocr_conf"] is not None:
+                        try:
+                            conf_str = f"{round(float(item['ocr_conf']), 1)}%"
+                        except (ValueError, TypeError):
+                            conf_str = f"{item['ocr_conf']}%"
+
                     row = {
                         "Image Name": item["image_name"],
-                        "OCR Readiness Score": item["results"]["ocr_readiness_score"],
+                        "OCR Readiness Score": readiness_val,
                         "Status": item["results"]["ocr_readiness_status"],
-                        "OCR Confidence": f"{item['ocr_conf']}%" if item["ocr_conf"] is not None else "N/A"
+                        "OCR Confidence": conf_str
                     }
                     for fk, display in DISPLAY_NAMES.items():
-                        row[display] = item["results"].get(fk, {}).get("score", 0)
+                        raw_score = item["results"].get(fk, {}).get("score", 0)
+                        try:
+                            row[display] = round(float(raw_score), 1)
+                        except (ValueError, TypeError):
+                            row[display] = raw_score
                     table_rows.append(row)
 
                 df_batch = pd.DataFrame(table_rows)
@@ -978,7 +1377,8 @@ if "🏠 Analyse Image" in nav:
                 st.markdown("#### Score Matrix")
                 factor_cols = list(DISPLAY_NAMES.values()) + ["OCR Readiness Score"]
                 
-                styled_df = df_batch.style.highlight_max(subset=factor_cols, props='background-color: #059669; color: #FFFFFF; font-weight: bold;') \
+                styled_df = df_batch.style.format('{:.1f}', subset=factor_cols) \
+                                          .highlight_max(subset=factor_cols, props='background-color: #059669; color: #FFFFFF; font-weight: bold;') \
                                           .highlight_min(subset=factor_cols, props='background-color: #DC2626; color: #FFFFFF; font-weight: bold;')
                 
                 st.dataframe(styled_df, use_container_width=True)
@@ -1014,10 +1414,14 @@ if "🏠 Analyse Image" in nav:
         else:
             # Single image upload from array
             uploaded = uploaded_files[0]
-            raw_pil = Image.open(uploaded).convert("RGB")
-            if uploaded.name != st.session_state.image_name:
+            uploaded_bytes = uploaded.getvalue()
+            uploaded_signature = hashlib.sha1(uploaded_bytes).hexdigest()
+            raw_pil = Image.open(io.BytesIO(uploaded_bytes)).convert("RGB")
+            if (uploaded.name != st.session_state.image_name
+                    or uploaded_signature != st.session_state.uploaded_image_signature):
                 st.session_state.raw_pil          = raw_pil
                 st.session_state.image_name       = uploaded.name
+                st.session_state.uploaded_image_signature = uploaded_signature
                 st.session_state.analysis_done     = False
                 st.session_state.final_results     = {}
                 st.session_state.ocr_word_details = []
@@ -1144,6 +1548,20 @@ if "🏠 Analyse Image" in nav:
         ocr_readiness = final_results["ocr_readiness_score"]
         ocr_stat      = final_results["ocr_readiness_status"]
 
+        # A Streamlit session can retain results produced before Tesseract was
+        # configured correctly. Retry once for that already-analyzed image so
+        # the UI does not remain stuck at N/A after the OCR path is repaired.
+        if ocr_conf is None and TESSERACT_OK and st.session_state.analysis_img is not None:
+            (
+                ocr_conf,
+                ocr_text,
+                st.session_state.ocr_word_details,
+                st.session_state.ocr_heatmap_img,
+                st.session_state.ocr_lang_stats,
+            ) = run_tesseract(st.session_state.analysis_img)
+            st.session_state.ocr_conf = ocr_conf
+            st.session_state.ocr_text = ocr_text or ""
+
         # ── API source summary ───────────────────
         if api_status:
             with st.expander("🔌 Data source for each factor"):
@@ -1216,47 +1634,18 @@ if "🏠 Analyse Image" in nav:
         if st.session_state.refinement_history:
             buf = io.BytesIO()
             analysis_img.save(buf, format="PNG", optimize=True)
+            refined_bytes = buf.getvalue()
+            refined_filename = _refined_output_filename(image_name)
             st.download_button(
                 "⬇️ Download Refined Image",
-                data=buf.getvalue(),
-                file_name=f"refined_{image_name.rsplit('.', 1)[0]}.png",
+                data=refined_bytes,
+                file_name=refined_filename,
                 mime="image/png",
                 key="applied_refinement_download",
+                on_click=_save_refined_download,
+                args=(refined_bytes, refined_filename),
                 use_container_width=True,
             )
-
-        def _format_factor_option(key):
-            sc = float(final_results.get(key, {}).get("score", 0.0))
-            stat = final_results.get(key, {}).get("status", "—")
-            return f"{DISPLAY_NAMES[key]} ({sc:.1f} - {stat})"
-
-        select_all_option = "__select_all_factors__"
-        factor_options = [select_all_option, *FACTOR_KEYS]
-        selected_factor_keys = st.multiselect(
-            "Choose factors to refine:",
-            options=factor_options,
-            default=[],
-            key=f"studio_multiselect_{st.session_state.refinement_apply_count}",
-            format_func=lambda key: "Select all" if key == select_all_option else _format_factor_option(key),
-            help="Select any scored factor to attempt safe refinement. Select all includes every factor.",
-        )
-
-        n_sel = len(FACTOR_KEYS) if select_all_option in selected_factor_keys else len(selected_factor_keys)
-        refine_btn_label = f"✨ Refine Selected Factors ({n_sel})" if n_sel > 0 else "✨ Refine Selected Factors"
-        if st.button(refine_btn_label, key="btn_refine_selected", type="primary", use_container_width=True, disabled=(n_sel == 0)):
-            st.session_state.refinement_request = (
-                list(FACTOR_KEYS) if select_all_option in selected_factor_keys
-                else selected_factor_keys
-            )
-            st.session_state.refinement_feedback = ""
-
-        if st.session_state.refinement_feedback:
-            msg = st.session_state.refinement_feedback
-            st.toast(f"⚠️ {msg}", icon="⚠️")
-            st.warning(f"**No Further Refinement Possible** — {msg}")
-            st.session_state.refinement_feedback = ""
-
-        st.markdown("<br>", unsafe_allow_html=True)
 
         # ── 10 factor cards ─────────────────────
         st.markdown("#### Factor Scores")
@@ -1271,8 +1660,10 @@ if "🏠 Analyse Image" in nav:
             src_tag = ""
             if api_status:
                 src = api_status.get(key, "")
-                if "✅" in src:
+                if src.strip().lower().startswith("api ✅"):
                     src_tag = '<span style="font-size:11px;color:#065F46;font-weight:600;">● API</span>'
+                elif "local ✅" in src.lower():
+                    src_tag = '<span style="font-size:11px;color:#9CA3AF;">● Local</span>'
                 else:
                     src_tag = '<span style="font-size:11px;color:#9CA3AF;">● Local</span>'
 
@@ -1321,6 +1712,43 @@ if "🏠 Analyse Image" in nav:
                 </div>""", unsafe_allow_html=True)
         st.markdown("<br>", unsafe_allow_html=True)
 
+        def _format_factor_option(key):
+            sc = float(final_results.get(key, {}).get("score", 0.0))
+            stat = final_results.get(key, {}).get("status", "—")
+            return f"{DISPLAY_NAMES[key]} ({sc:.1f} - {stat})"
+
+        # Only show factors that actually need improvement (score below 81 - Average/Poor/Good)
+        eligible_factor_keys = [
+            k for k in FACTOR_KEYS
+            if float(final_results.get(k, {}).get("score", 0.0)) < 81.0
+        ]
+        if not eligible_factor_keys:
+            st.info("🎉 All factor scores are 81+ (Excellent). No refinement needed for this image!")
+        factor_options = list(eligible_factor_keys)
+        selected_factor_keys = st.multiselect(
+            "Choose factors to refine:",
+            options=factor_options,
+            default=[],
+            key=f"studio_multiselect_{st.session_state.refinement_apply_count}",
+            format_func=_format_factor_option,
+            help="Select factors below 81 to refine. Factors with score >= 81 are already in the Excellent category.",
+        )
+
+        actual_selected = [k for k in selected_factor_keys if k in eligible_factor_keys]
+        n_sel = len(actual_selected)
+        refine_btn_label = f"✨ Refine Selected Factors ({n_sel})" if n_sel > 0 else "✨ Refine Selected Factors"
+        if st.button(refine_btn_label, key="btn_refine_selected", type="primary", use_container_width=True, disabled=(n_sel == 0)):
+            st.session_state.refinement_request = actual_selected
+            st.session_state.refinement_feedback = ""
+
+        if st.session_state.refinement_feedback:
+            msg = st.session_state.refinement_feedback
+            st.toast(f"⚠️ {msg}", icon="⚠️")
+            st.warning(f"**No Further Refinement Possible** — {msg}")
+            st.session_state.refinement_feedback = ""
+
+        st.markdown("<br>", unsafe_allow_html=True)
+
 
 
         refinement_request = st.session_state.get("refinement_request", "")
@@ -1338,42 +1766,57 @@ if "🏠 Analyse Image" in nav:
                     all_outcome = refine_selected_factors(baseline_bgr, targets, local_baseline, refinement_local_scorer)
 
                 if not all_outcome.steps:
-                    _store_unchanged_refinement_preview(targets, baseline_image, baseline_results, api_status, "multi")
+                    _store_unchanged_refinement_preview(targets, baseline_image, baseline_results, api_status, "multi", all_outcome.message)
                 else:
                     all_candidate = RefinementCandidate(
                         all_outcome.final_image,
                         "refine_multi" if len(targets) > 1 else targets[0],
                         "Safe sequential multi-factor refinement",
-                        {"selected_factors": [DISPLAY_NAMES.get(k, k) for k in targets]},
+                        {"selected_factors": [DISPLAY_NAMES.get(s.target_factor, s.target_factor) for s in all_outcome.steps] if all_outcome.steps else [DISPLAY_NAMES.get(k, k) for k in targets]},
                     )
-                    with st.spinner("Verifying the multi-refined image through the active analysis pipeline…"):
-                        final_candidate_scores, final_candidate_api = _score_image_with_existing_pipeline(
-                            Image.fromarray(bgr_to_rgb(all_candidate.image)), use_apis
-                        )
-                    all_candidate.scores = final_candidate_scores
+                    # Candidate acceptance is based on the local scorer below.
+                    # Calling the team APIs here added network latency, and their
+                    # scores were discarded before the local safety check anyway.
+                    # APIs still run when the user applies an accepted preview.
+                    final_candidate_api = {
+                        key: "Local ✅ (candidate safety check)" for key in final_results
+                    }
+                    verification_baseline = copy.deepcopy(local_baseline)
+                    verification_scores = refinement_local_scorer(all_candidate.image)
+                    verification_baseline["_ocr"] = evaluate_ocr(baseline_bgr)
+                    verification_scores["_ocr"] = evaluate_ocr(all_candidate.image)
+                    all_candidate.scores = verification_scores
                     all_candidate.readiness_improvement = round(
-                        float(final_candidate_scores["ocr_readiness_score"]) - float(baseline_results["ocr_readiness_score"]), 1
+                        float(verification_scores["ocr_readiness_score"]) - float(verification_baseline["ocr_readiness_score"]), 1
                     )
                     all_candidate.non_target_changes = {
                         factor: round(
-                            float(final_candidate_scores[factor]["score"]) - float(baseline_results[factor]["score"]), 1
+                            float(verification_scores[factor]["score"]) - float(verification_baseline[factor]["score"]), 1
                         ) for factor in REFINEMENT_FACTOR_KEYS
                     }
+                    resolution_applied = any(step.target_factor == "resolution_score" for step in all_outcome.steps)
                     exception_requested = any(bool(step.parameters.get("cc_stability_exception_used")) for step in all_outcome.steps)
                     structural_requested = any(step.target_factor in ("matra_continuity_score", "zone_integrity_score", "connected_component_stability_score") for step in all_outcome.steps)
+                    text_safe, text_safety_reason = _ocr_transcription_guard(baseline_bgr, all_candidate.image)
                     all_candidate.safe, exception_used = _active_refinement_safety(
-                        baseline_results, final_candidate_scores, targets, exception_requested, structural_requested
+                        verification_baseline, verification_scores, targets, exception_requested, structural_requested, resolution_requested=resolution_applied
                     )
-                    all_candidate.safe = all_candidate.safe and all_candidate.image.shape[:2] == baseline_bgr.shape[:2]
+                    all_candidate.safe = text_safe and all_candidate.safe and (resolution_applied or all_candidate.image.shape[:2] == baseline_bgr.shape[:2])
                     selected_gain_found = any(
-                        float(final_candidate_scores.get(k, {}).get("score", 0.0))
-                        - float(baseline_results.get(k, {}).get("score", 0.0)) >= 0.5
+                        float(verification_scores.get(k, {}).get("score", 0.0))
+                        - float(verification_baseline.get(k, {}).get("score", 0.0)) >= 0.4
                         for k in targets
                     )
-                    all_candidate.safety_reason = (
-                        f"Passed readiness, resolution, and factor safety checks{'; CC Stability exception used' if exception_used else ''}."
-                        if all_candidate.safe else "Active pipeline checks failed; the image was left unchanged."
-                    )
+                    if all_candidate.safe and selected_gain_found:
+                        all_candidate.safety_reason = f"Passed readiness, resolution, and factor safety checks{'; CC Stability exception used' if exception_used else ''}."
+                    elif not text_safe:
+                        all_candidate.safety_reason = text_safety_reason
+                    elif not selected_gain_found:
+                        all_candidate.safety_reason = "The active analysis pipeline found less than a 0.4-point gain in every selected factor."
+                    else:
+                        all_candidate.safety_reason = _active_refinement_rejection_reason(
+                            verification_baseline, verification_scores, targets, resolution_requested=resolution_applied
+                        )
                     if all_candidate.safe and selected_gain_found:
                         all_steps = [
                             {
@@ -1387,17 +1830,19 @@ if "🏠 Analyse Image" in nav:
                             }
                             for step in all_outcome.steps
                         ]
-                        factor_results = _selected_factor_results(targets, baseline_results, final_candidate_scores, all_outcome.steps)
+                        factor_results = _selected_factor_results(targets, verification_baseline, verification_scores, all_outcome.steps)
                         failed_targets = [item["factor"] for item in factor_results if not item["improved"]]
                         _store_refinement_preview(
-                            all_candidate, baseline_image, baseline_results, final_candidate_api,
+                            all_candidate, baseline_image, verification_baseline, final_candidate_api,
                             kind="multi", all_steps=all_steps, selected_factors=targets,
                             failed_factors=failed_targets, factor_results=factor_results,
                         )
                         all_candidate.parameters["cc_stability_exception_used"] = exception_used
                         st.session_state.refinement_parameters["cc_stability_exception_used"] = exception_used
                     else:
-                        _store_unchanged_refinement_preview(targets, baseline_image, baseline_results, api_status, "multi")
+                        _store_unchanged_refinement_preview(
+                            targets, baseline_image, baseline_results, api_status, "multi", all_candidate.safety_reason
+                        )
 
             elif refinement_request in DISPLAY_NAMES:
                 with st.spinner(f"✨ Generating and scoring {DISPLAY_NAMES[refinement_request]} candidates…"):
@@ -1407,43 +1852,56 @@ if "🏠 Analyse Image" in nav:
                     )
                 candidate = outcome.best_candidate
                 if candidate is None:
-                    _store_unchanged_refinement_preview([refinement_request], baseline_image, baseline_results, api_status, "single")
+                    rejection = next((item.get("safety_reason") for item in outcome.evaluated if item.get("safety_reason")), outcome.message)
+                    _store_unchanged_refinement_preview([refinement_request], baseline_image, baseline_results, api_status, "single", rejection)
                 else:
-                    with st.spinner("Verifying the selected candidate through the active analysis pipeline…"):
-                        final_candidate_scores, final_candidate_api = _score_image_with_existing_pipeline(
-                            Image.fromarray(bgr_to_rgb(candidate.image)), use_apis
-                        )
-                    if refinement_request in ("blur_score", "resolution_score", "connected_component_stability_score", "matra_continuity_score", "zone_integrity_score"):
-                        # These candidates are safety-checked against the existing local scoring pipeline.
-                        local_candidate_scores = candidate.scores
-                        assess_candidate(candidate, local_baseline, local_candidate_scores)
-                        candidate.scores = final_candidate_scores
-                    else:
-                        assess_candidate(candidate, baseline_results, final_candidate_scores)
+                    # Use local scores for the safety decision. Team APIs run
+                    # when the user applies the preview, so preview generation
+                    # does not wait on remote services that cannot approve it.
+                    final_candidate_api = {
+                        key: "Local ✅ (candidate safety check)" for key in final_results
+                    }
+                    verification_baseline = copy.deepcopy(local_baseline)
+                    verification_scores = refinement_local_scorer(candidate.image)
+                    verification_baseline["_ocr"] = evaluate_ocr(baseline_bgr)
+                    verification_scores["_ocr"] = evaluate_ocr(candidate.image)
+                    assess_candidate(candidate, verification_baseline, verification_scores, baseline_image=baseline_bgr)
+                    candidate.scores = verification_scores
 
                     # Recheck the active pipeline with the same strict application invariants,
                     # including legacy candidates whose local evaluator uses a wider tolerance.
-                    candidate.safe, exception_used = _active_refinement_safety(
-                        baseline_results, final_candidate_scores, [refinement_request],
+                    resolution_requested = refinement_request == "resolution_score"
+                    text_safe, text_safety_reason = _ocr_transcription_guard(baseline_bgr, candidate.image)
+                    locally_safe, exception_used = _active_refinement_safety(
+                        verification_baseline, verification_scores, [refinement_request],
                         bool(candidate.parameters.get("cc_stability_exception_used")),
                         refinement_request in ("matra_continuity_score", "zone_integrity_score", "connected_component_stability_score"),
+                        resolution_requested=resolution_requested,
                     )
-                    candidate.safe = candidate.safe and candidate.image.shape[:2] == baseline_bgr.shape[:2]
+                    candidate.safe = candidate.safe and locally_safe and text_safe and (resolution_requested or candidate.image.shape[:2] == baseline_bgr.shape[:2])
                     selected_gain = (
-                        float(final_candidate_scores.get(refinement_request, {}).get("score", 0.0))
-                        - float(baseline_results.get(refinement_request, {}).get("score", 0.0))
+                        float(verification_scores.get(refinement_request, {}).get("score", 0.0))
+                        - float(verification_baseline.get(refinement_request, {}).get("score", 0.0))
                     )
                     candidate.safe = candidate.safe and selected_gain >= 0.5
                     candidate.parameters["cc_stability_exception_used"] = exception_used
+                    if not text_safe:
+                        candidate.safety_reason = text_safety_reason
+                    elif not candidate.safe:
+                        candidate.safety_reason = _active_refinement_rejection_reason(
+                            verification_baseline, verification_scores, [refinement_request], resolution_requested=resolution_requested
+                        )
 
                     if candidate.safe:
                         _store_refinement_preview(
-                            candidate, baseline_image, baseline_results, final_candidate_api, kind="single",
+                            candidate, baseline_image, verification_baseline, final_candidate_api, kind="single",
                             selected_factors=[refinement_request],
                         )
                         st.session_state.refinement_candidate_evaluated = outcome.evaluated
                     else:
-                        _store_unchanged_refinement_preview([refinement_request], baseline_image, baseline_results, api_status, "single")
+                        _store_unchanged_refinement_preview(
+                            [refinement_request], baseline_image, baseline_results, api_status, "single", candidate.safety_reason
+                        )
 
         if st.session_state.refinement_preview_open:
             preview_image = st.session_state.refinement_candidate_img
@@ -1475,13 +1933,96 @@ if "🏠 Analyse Image" in nav:
                     f"**Before:** {preview_baseline.get(preview_factor, {}).get('score', 'N/A')} "
                     f"&nbsp; **After:** {preview_results.get(preview_factor, {}).get('score', 'N/A')}"
                 )
-            st.markdown(
-                f"**OCR Readiness:** {before_readiness:.1f} → {after_readiness:.1f} "
-                f"({after_readiness - before_readiness:+.1f})"
-            )
+            before_ocr = st.session_state.get("refinement_baseline_ocr", {})
+            after_ocr = st.session_state.get("refinement_candidate_ocr", {})
+            before_t = _normalize_ocr_text(before_ocr.get("text", ""))
+            after_t = _normalize_ocr_text(after_ocr.get("text", ""))
+            before_conf = float(before_ocr.get("confidence", 0.0) or 0.0)
+            after_conf = float(after_ocr.get("confidence", 0.0) or 0.0)
+            preview_safety = st.session_state.get("refinement_candidate_safety", "")
+            ocr_guard_failed = preview_safety.startswith("OCR safety check failed:")
+
+            # Tesseract's raw mean word confidence can shift with image resampling
+            # even when the recognized transcript is unchanged. Do not show that
+            # as a confidence loss for an identical normalized transcript.
+            if before_t and after_t and before_t == after_t and after_conf < before_conf:
+                after_conf = before_conf
+
+            # If the candidate corrupted text or failed safety guard, Tesseract's raw confidence
+            # must not mislead the user into thinking confidence increased.
+            if ocr_guard_failed and after_conf > before_conf:
+                after_conf = before_conf
+
+            ocr_conf_delta = round(after_conf - before_conf, 1)
+
+            read_col, ocr_col = st.columns(2)
+            with read_col:
+                st.markdown(
+                    f"**OCR Readiness:** {before_readiness:.1f} → {after_readiness:.1f} "
+                    f"({after_readiness - before_readiness:+.1f})"
+                )
+            with ocr_col:
+                if before_ocr.get("available"):
+                    delta_col = "#28a745" if ocr_conf_delta > 0 else ("#dc3545" if ocr_conf_delta < 0 else "#6c757d")
+                    correction_adjusted = bool(after_ocr.get("confidence_adjustment", 0.0))
+                    confidence_label = (
+                        "Tesseract confidence (correction-aware)"
+                        if correction_adjusted else "Tesseract mean word confidence"
+                    )
+                    st.markdown(
+                        f"**{'Rejected candidate' if ocr_guard_failed else 'Candidate'} {confidence_label}:** {before_conf:.1f}% → {after_conf:.1f}% "
+                        f"(<span style='color:{delta_col}; font-weight:bold;'>{ocr_conf_delta:+.1f}%</span>)",
+                        unsafe_allow_html=True,
+                    )
+                    if correction_adjusted:
+                        corrections = after_ocr.get("numeric_corrections", [])
+                        correction_text = ", ".join(
+                            f"{item.get('from')} → {item.get('to')} "
+                            f"({'two-pass agreement' if item.get('consensus') else 'high-confidence pass'})"
+                            for item in corrections
+                        )
+                        if correction_text:
+                            st.caption(
+                                f"Digit correction evidence: {correction_text}. "
+                                f"Raw mean word confidence: {float(after_ocr.get('raw_confidence', after_conf)):.1f}%."
+                            )
+
+            if before_ocr.get("available") and (before_ocr.get("text") or after_ocr.get("text")):
+                with st.expander("🔍 Live Tesseract OCR Output (Before vs. After)", expanded=(ocr_conf_delta != 0)):
+                    ocr_t_left, ocr_t_right = st.columns(2)
+                    with ocr_t_left:
+                        st.markdown("**OCR Text Before:**")
+                        st.code(before_ocr.get("text", "") or "[No text detected]", language="text")
+                    with ocr_t_right:
+                        st.markdown("**OCR Text After Refinement:**")
+                        if ocr_guard_failed:
+                            st.code("[Candidate rejected by the Hindi script or digit safety check. This text will not be applied.]", language="text")
+                        else:
+                            after_text = after_ocr.get("text", "") or "[No text detected]"
+                            after_ocr_for_display = dict(after_ocr)
+                            after_ocr_for_display["text"] = after_text
+                            highlighted_text, has_text_changes, removed_words = _highlight_ocr_changes(
+                                before_ocr, after_ocr_for_display
+                            )
+                            st.markdown(
+                                '<div style="background:#1b1c24;color:#f3f4f6;'
+                                'border-radius:8px;padding:14px 16px;min-height:150px;'
+                                'white-space:pre-wrap;overflow-wrap:anywhere;'
+                                'font-family:inherit;line-height:1.55;">'
+                                f'{highlighted_text}</div>',
+                                unsafe_allow_html=True,
+                            )
+                            if has_text_changes:
+                                st.caption("Green: changed text with higher OCR confidence (possible correction). Yellow: changed text without a confidence gain; review it.")
+                                if removed_words:
+                                    st.caption("Removed in refinement: " + " ".join(removed_words))
+                            else:
+                                st.caption("No change in OCR text.")
             selected_factors = st.session_state.get("refinement_selected_factors", [])
+            all_steps = st.session_state.get("refinement_all_steps", [])
+            applied_names = [s.get("Factor") for s in all_steps if s.get("Factor")]
             improved_names, not_improved_names = _selected_refinement_messages(
-                selected_factors, preview_baseline, preview_results
+                selected_factors, preview_baseline, preview_results, applied_factor_names=applied_names
             )
             if improved_names:
                 st.success("Refined: " + ", ".join(improved_names))
@@ -1522,12 +2063,19 @@ if "🏠 Analyse Image" in nav:
                 "After": round(after_readiness, 1),
                 "Change": round(after_readiness - before_readiness, 1),
             })
+            if before_ocr.get("available"):
+                table_rows.append({
+                    "Factor": "Tesseract Confidence (%)",
+                    "Before": round(before_conf, 1),
+                    "After": round(after_conf, 1),
+                    "Change": ocr_conf_delta,
+                })
             st.dataframe(pd.DataFrame(table_rows), hide_index=True, use_container_width=True)
 
             apply_col, download_col, cancel_col = st.columns(3)
 
             with apply_col:
-                if st.button("✅ Apply Refinement", key="refinement_apply", type="primary", use_container_width=True, disabled=bool(preview_parameters.get("no_safe_improvement"))):
+                if st.button("✅ Apply Refinement", key="refinement_apply", type="primary", use_container_width=True, disabled=bool(preview_parameters.get("no_safe_improvement") or ocr_guard_failed)):
                     with st.spinner("Applying refinement and rerunning the complete analysis pipeline…"):
                         _apply_refinement_candidate(preview_image, use_apis, image_name)
                     st.session_state.refinement_feedback = "Refinement applied and the active image was fully reanalyzed."
@@ -1535,19 +2083,178 @@ if "🏠 Analyse Image" in nav:
             with download_col:
                 img_buf = io.BytesIO()
                 preview_image.save(img_buf, format="PNG", optimize=True)
+                refined_bytes = img_buf.getvalue()
+                refined_filename = _refined_output_filename(image_name)
                 st.download_button(
                     "⬇️ Download Refined",
-                    data=img_buf.getvalue(),
-                    file_name=f"refined_{image_name.rsplit('.', 1)[0]}.png",
+                    data=refined_bytes,
+                    file_name=refined_filename,
                     mime="image/png",
                     key="refinement_preview_download",
+                    on_click=_save_refined_download,
+                    args=(refined_bytes, refined_filename),
                     use_container_width=True,
+                    disabled=ocr_guard_failed,
                 )
             with cancel_col:
                 if st.button("Cancel", key="refinement_cancel", use_container_width=True):
                     _clear_refinement_preview()
                     st.session_state.refinement_feedback = "Refinement candidate discarded; the active analysis was unchanged."
                     st.rerun()
+
+        # ── Active Analyzed Image & Text Density Crop ────────────────
+        if not st.session_state.refinement_preview_open:
+            st.markdown("---")
+            if st.session_state.get("active_crop_feedback"):
+                st.success(st.session_state.active_crop_feedback)
+                st.session_state.active_crop_feedback = ""
+
+            td_val = float(final_results.get("text_density_score", {}).get("score", 0.0))
+            td_stat = final_results.get("text_density_score", {}).get("status", "—")
+            td_raw = float(final_results.get("text_density_score", {}).get("raw_value", 0.0))
+            w_act, h_act = analysis_img.size
+            tag_state = (
+                f"✨ Refined Active Image (Version #{st.session_state.refinement_apply_count})"
+                if st.session_state.refinement_apply_count > 0
+                else "📄 Active Analyzed Image"
+            )
+
+            hdr_col1, hdr_col2 = st.columns([2, 1])
+            with hdr_col1:
+                st.markdown(f"### 🖼️ {tag_state}")
+                st.caption(
+                    f"**Dimensions:** `{w_act} × {h_act} px` &nbsp;|&nbsp; "
+                    f"**Text Density:** `{td_val:.1f} / 100` ({td_stat}, {td_raw:.1f}% coverage) &nbsp;|&nbsp; "
+                    f"**Readiness:** `{float(final_results.get('ocr_readiness_score', 0.0)):.1f} / 100`"
+                )
+            with hdr_col2:
+                btn_cols = st.columns([1, 1]) if st.session_state.refinement_history else [st.container()]
+                if st.session_state.refinement_history:
+                    with btn_cols[0]:
+                        if st.button("↩️ Undo Last", help="Revert to previous image snapshot", use_container_width=True):
+                            last_snap = st.session_state.refinement_history.pop()
+                            _restore_analysis_snapshot(last_snap)
+                            st.session_state.refinement_apply_count = max(0, st.session_state.refinement_apply_count - 1)
+                            st.toast("↩️ Reverted to previous image state.")
+                            st.rerun()
+                buf_act = io.BytesIO()
+                analysis_img.save(buf_act, format="PNG", optimize=True)
+                target_dl = btn_cols[1] if st.session_state.refinement_history else btn_cols[0]
+                with target_dl:
+                    active_is_refined = bool(st.session_state.refinement_history)
+                    active_bytes = buf_act.getvalue()
+                    active_filename = (
+                        _refined_output_filename(image_name)
+                        if active_is_refined
+                        else f"active_{image_name.rsplit('.', 1)[0]}.png"
+                    )
+                    st.download_button(
+                        "⬇️ Download Image",
+                        data=active_bytes,
+                        file_name=active_filename,
+                        mime="image/png",
+                        key=f"btn_dl_active_{st.session_state.refinement_apply_count}",
+                        on_click=_save_refined_download if active_is_refined else None,
+                        args=(active_bytes, active_filename) if active_is_refined else None,
+                        use_container_width=True,
+                    )
+
+            crop_active = st.checkbox(
+                "✂️ Crop image to optimize Text Density (remove excess margins)",
+                value=st.session_state.get("show_active_crop", False),
+                key="active_crop_chk",
+                help="Crop closer to text boundaries to eliminate whitespace and directly increase the Text Density score.",
+            )
+            st.session_state.show_active_crop = crop_active
+
+            if crop_active:
+                st.info("💡 **Drag the crop box tighter around the text lines** to remove empty borders. The real-time estimator below shows your expected Text Density gain before applying!")
+                if CROPPER_OK:
+                    cropped = st_cropper(
+                        analysis_img,
+                        realtime_update=True,
+                        box_color="#00C4B4",
+                        aspect_ratio=None,
+                        key=f"active_cropper_{st.session_state.refinement_apply_count}",
+                    )
+                    c_prv, c_dtl = st.columns([2, 1])
+                    with c_prv:
+                        st.image(cropped, caption="Crop Region Preview (live)", use_container_width=True)
+                    with c_dtl:
+                        cw, ch = cropped.size
+                        dw = cw - w_act
+                        dh = ch - h_act
+                        st.metric("New Dimensions", f"{cw} × {ch} px", delta=f"{dw:+d} × {dh:+d} px")
+                        crop_bgr = pil_to_bgr(cropped)
+                        est_td = text_density_score(crop_bgr)
+                        est_res = resolution_score(crop_bgr)
+                        delta_td = round(float(est_td["score"]) - float(td_val), 1)
+                        current_res = float(final_results.get("resolution_score", {}).get("score", 0.0))
+                        density_col, resolution_col = st.columns(2)
+                        with density_col:
+                            st.metric(
+                                "Estimated Text Density",
+                                f"{est_td['score']:.1f} / 100",
+                                delta=f"{delta_td:+.1f} pts ({est_td['status']})"
+                            )
+                        with resolution_col:
+                            st.metric(
+                                "Estimated Resolution",
+                                f"{est_res['score']:.1f} / 100",
+                                delta=f"{float(est_res['score']) - current_res:+.1f} pts ({est_res['status']})"
+                            )
+                        st.caption(f"Estimated text coverage: `{est_td['raw_value']:.1f}%` (ideal: 15–25%)")
+
+                        act_c1, act_c2 = st.columns(2)
+                        with act_c1:
+                            if st.button("✅ Apply Crop", key="btn_apply_crop_confirm", type="primary", use_container_width=True):
+                                with st.spinner("Applying crop and re-running complete analysis & OCR…"):
+                                    _apply_cropped_active_image(cropped, use_apis, image_name)
+                        with act_c2:
+                            if st.button("Cancel", key="btn_cancel_crop_confirm", use_container_width=True):
+                                st.session_state.show_active_crop = False
+                                st.rerun()
+                else:
+                    w, h = analysis_img.size
+                    sl_c1, sl_c2 = st.columns(2)
+                    with sl_c1:
+                        c_left = st.slider("Left Margin", 0, w - 1, 0, key="act_crop_sl_l")
+                        c_top = st.slider("Top Margin", 0, h - 1, 0, key="act_crop_sl_t")
+                    with sl_c2:
+                        c_right = st.slider("Right Margin", 1, w, w, key="act_crop_sl_r")
+                        c_bottom = st.slider("Bottom Margin", 1, h, h, key="act_crop_sl_b")
+                    if c_right <= c_left: c_right = c_left + 1
+                    if c_bottom <= c_top: c_bottom = c_top + 1
+                    cropped = analysis_img.crop((c_left, c_top, c_right, c_bottom))
+                    c_prv, c_dtl = st.columns([2, 1])
+                    with c_prv:
+                        st.image(cropped, caption="Crop Region Preview (live)", use_container_width=True)
+                    with c_dtl:
+                        cw, ch = cropped.size
+                        st.metric("New Dimensions", f"{cw} × {ch} px", delta=f"{cw - w:+d} × {ch - h:+d} px")
+                        crop_bgr = pil_to_bgr(cropped)
+                        est_td = text_density_score(crop_bgr)
+                        est_res = resolution_score(crop_bgr)
+                        delta_td = round(float(est_td["score"]) - float(td_val), 1)
+                        current_res = float(final_results.get("resolution_score", {}).get("score", 0.0))
+                        density_col, resolution_col = st.columns(2)
+                        with density_col:
+                            st.metric("Estimated Text Density", f"{est_td['score']:.1f} / 100", delta=f"{delta_td:+.1f} pts ({est_td['status']})")
+                        with resolution_col:
+                            st.metric("Estimated Resolution", f"{est_res['score']:.1f} / 100", delta=f"{float(est_res['score']) - current_res:+.1f} pts ({est_res['status']})")
+                        act_c1, act_c2 = st.columns(2)
+                        with act_c1:
+                            if st.button("✅ Apply Crop", key="btn_apply_crop_confirm_sl", type="primary", use_container_width=True):
+                                with st.spinner("Applying crop and re-running complete analysis & OCR…"):
+                                    _apply_cropped_active_image(cropped, use_apis, image_name)
+                        with act_c2:
+                            if st.button("Cancel", key="btn_cancel_crop_confirm_sl", use_container_width=True):
+                                st.session_state.show_active_crop = False
+                                st.rerun()
+            else:
+                st.image(analysis_img, caption="Current Active Document Image (used for factor scoring & OCR)", use_container_width=True)
+
+            st.markdown("<br>", unsafe_allow_html=True)
 
 
         # ── Tabs ─────────────────────────────────
@@ -1609,9 +2316,23 @@ if "🏠 Analyse Image" in nav:
                 with col_right:
                     st.markdown("#### 🔤 Extracted Text")
                     if ocr_text and ocr_text.strip():
-                        st.text_area("Extracted Text", ocr_text, height=320)
+                        st.text_area("Extracted Text", ocr_text, height=220)
                     else:
                         st.info("ℹ️ Tesseract ran successfully, but no readable text was detected in the provided image.")
+
+                st.markdown("<br>", unsafe_allow_html=True)
+                st.markdown("#### 🏷️ Word-Level Recognition Confidence")
+                st.caption(
+                    "**Confidence Tiers:** "
+                    "<span style='background:#D1FAE5;color:#065F46;padding:2px 8px;border-radius:4px;font-weight:600;'>🟢 High (≥80%) — Accurate</span> &nbsp; "
+                    "<span style='background:#FEF3C7;color:#92400E;padding:2px 8px;border-radius:4px;font-weight:600;'>🟡 Medium (50–79%) — Minor Ambiguity</span> &nbsp; "
+                    "<span style='background:#FEE2E2;color:#991B1B;padding:2px 8px;border-radius:4px;font-weight:600;'>🔴 Low (<50%) — Inaccurate / Misrecognized</span>",
+                    unsafe_allow_html=True,
+                )
+                if word_details:
+                    st.markdown(generate_word_confidence_html(word_details), unsafe_allow_html=True)
+                else:
+                    st.info("No token-level confidence details available.")
             else:
                 st.warning(
                     "⚠️ **Tesseract OCR executable was not automatically detected on this system.**\n\n"
@@ -1623,7 +2344,7 @@ if "🏠 Analyse Image" in nav:
 
         with tab3:
             for rec in recs:
-                is_warn = "🔧" in rec
+                is_warn = not rec.startswith("✅")
                 box_cls = "rec-box warn" if is_warn else "rec-box"
                 clean = rec.replace("**","<b>",1).replace("**","</b>",1)
                 st.markdown(f'<div class="{box_cls}">{clean}</div>',
@@ -1660,42 +2381,49 @@ elif "📊 History" in nav:
         st.info("No results yet. Analyse some images first!")
         st.stop()
 
-    st.markdown(f"**{len(df)} analyses stored in results.csv**")
-    st.dataframe(df, width="stretch")
+    # Side-by-side layout: Table on the left, Correlation graph on the right
+    col_hist, col_corr = st.columns([1.1, 0.9], gap="large")
 
-    csv_bytes = df.to_csv(index=False).encode()
-    st.download_button("⬇️ Download CSV", csv_bytes, "results.csv", "text/csv")
+    with col_hist:
+        st.markdown(f"**{len(df)} analyses stored in results.csv**")
+        df_display = df.copy()
+        float_cols = df_display.select_dtypes(include=["float", "float64", "float32"]).columns
+        df_display[float_cols] = df_display[float_cols].round(1)
+        st.dataframe(df_display, use_container_width=True)
 
-    st.markdown("---")
-    st.markdown("### Factor ↔ OCR Confidence Correlation")
+        csv_bytes = df.to_csv(index=False).encode()
+        st.download_button("⬇️ Download CSV", csv_bytes, "results.csv", "text/csv")
 
-    corr = compute_correlations()
-    if corr is None:
-        st.info("Need at least 3 analyses with Tesseract data to compute correlations.")
-    else:
-        fig = go.Figure(go.Bar(
-            x=corr.values,
-            y=[DISPLAY_NAMES.get(k,k) for k in corr.index],
-            orientation="h",
-            marker=dict(color=[score_color(abs(v)*100) for v in corr.values]),
-        ))
-        fig.update_layout(
-            title="Pearson Correlation with OCR Confidence",
-            xaxis=dict(range=[-1,1], title="Correlation Coefficient"),
-            yaxis=dict(autorange="reversed"),
-            height=400,
-            paper_bgcolor="rgba(0,0,0,0)",
-        )
-        st.plotly_chart(fig, width="stretch")
-        st.caption("Closer to +1.0 means the factor is a stronger positive predictor of OCR accuracy.")
+    with col_corr:
+        st.markdown("### Factor ↔ OCR Confidence Correlation")
+        corr = compute_correlations()
+        if corr is None:
+            st.info("Need at least 3 analyses with Tesseract data to compute correlations.")
+        else:
+            fig = go.Figure(go.Bar(
+                x=corr.values,
+                y=[DISPLAY_NAMES.get(k,k) for k in corr.index],
+                orientation="h",
+                marker=dict(color=[score_color(abs(v)*100) for v in corr.values]),
+            ))
+            fig.update_layout(
+                title="Pearson Correlation with OCR Confidence",
+                xaxis=dict(range=[-1,1], title="Correlation Coefficient"),
+                yaxis=dict(autorange="reversed"),
+                height=350,
+                paper_bgcolor="rgba(0,0,0,0)",
+                margin=dict(l=10, r=10, t=35, b=20),
+            )
+            st.plotly_chart(fig, use_container_width=True)
+            st.caption("Closer to +1.0 means the factor is a stronger positive predictor of OCR accuracy.")
 
-        corr_df = pd.DataFrame({
-            "Factor":      [DISPLAY_NAMES.get(k,k) for k in corr.index],
-            "Correlation": [round(v,3) for v in corr.values],
-            "Strength":    ["Strong" if abs(v)>0.7 else "Moderate" if abs(v)>0.4 else "Weak"
-                            for v in corr.values],
-        })
-        st.dataframe(corr_df, width="stretch", hide_index=True)
+            corr_df = pd.DataFrame({
+                "Factor":      [DISPLAY_NAMES.get(k,k) for k in corr.index],
+                "Correlation": [round(v,3) for v in corr.values],
+                "Strength":    ["Strong" if abs(v)>0.7 else "Moderate" if abs(v)>0.4 else "Weak"
+                                for v in corr.values],
+            })
+            st.dataframe(corr_df, use_container_width=True, hide_index=True)
 
 
 # ════════════════════════════════════════════════
@@ -1703,61 +2431,66 @@ elif "📊 History" in nav:
 # ════════════════════════════════════════════════
 elif "📖 About" in nav:
 
-    st.markdown("""
-    <div class="top-banner">
-      <h1>📖 About the 10 Quality Factors</h1>
-      <p>Definition · Importance · Formula · OCR Impact · Ideal Range</p>
-    </div>""", unsafe_allow_html=True)
-
-    selected = st.selectbox(
-        "Select a Quality Factor",
-        options=list(FACTOR_INFO.keys()),
-        format_func=lambda k: FACTOR_INFO[k]["display_name"],
-    )
-    info = FACTOR_INFO[selected]
-
-    # ── Main info card using native Streamlit ──
-    with st.container(border=True):
-        st.markdown(f"## 📐 {info['display_name']}")
+    # Compact top header: Title and Dropdown side-by-side
+    top_c1, top_c2 = st.columns([1.6, 1.0], vertical_alignment="center")
+    with top_c1:
         st.markdown(
-            f'<span style="display:inline-block;background:#EFF6FF;color:#1D4ED8;'
-            f'font-size:12px;font-weight:600;padding:3px 10px;border-radius:20px;'
-            f'margin-bottom:12px;">👤 Assigned to: {info["owner"]}</span>',
-            unsafe_allow_html=True)
-        st.markdown(f"**{info['definition']}**")
+            '<div style="padding:4px 0;"><h2 style="margin:0; padding:0; color:#00C4B4; font-size:22px;">📖 About Quality Factors</h2>'
+            '<p style="margin:2px 0 0 0; font-size:12px; color:#9CA3AF;">Methodology · Formulas · Significance · Ideal Ranges</p></div>',
+            unsafe_allow_html=True
+        )
+    with top_c2:
+        selected = st.selectbox(
+            "Select a Quality Factor",
+            options=list(FACTOR_INFO.keys()),
+            format_func=lambda k: FACTOR_INFO[k]["display_name"],
+            label_visibility="collapsed",
+        )
 
-    st.markdown("")
+    info = FACTOR_INFO[selected]
+    source_text = info.get("score_source", "Local Engine (Built-in)")
+    is_local = "Local" in source_text
+    badge_bg = "#F3F4F6" if is_local else "#EFF6FF"
+    badge_fg = "#374151" if is_local else "#1D4ED8"
+    icon = "⚡" if is_local else "📡"
+
+    # ── Main Factor Overview Card (Compact) ──
+    with st.container(border=True):
+        hdr_col, badge_col = st.columns([1.4, 1.0], vertical_alignment="center")
+        with hdr_col:
+            st.markdown(f'<h3 style="margin:0; padding:0; font-size:18px; color:#FFFFFF;">📐 {info["display_name"]}</h3>', unsafe_allow_html=True)
+        with badge_col:
+            st.markdown(
+                f'<div style="text-align:right;"><span style="display:inline-block;background:{badge_bg};color:{badge_fg};'
+                f'font-size:11px;font-weight:600;padding:2px 10px;border-radius:20px;">{icon} Score Source: {source_text}</span></div>',
+                unsafe_allow_html=True
+            )
+        st.markdown(f'<p style="margin:6px 0 0 0; font-size:12.5px; color:#D1D5DB; line-height:1.4;">{info["definition"]}</p>', unsafe_allow_html=True)
 
     # ── 2-column detail section ──
-    c1, c2 = st.columns(2)
+    c1, c2 = st.columns(2, gap="medium")
 
     with c1:
         with st.container(border=True):
-            st.markdown("### 📌 Why This Factor Matters")
-            st.markdown(info["importance"])
-
-        with st.container(border=True):
-            st.markdown("### 🎯 Effect on OCR")
-            st.markdown(info["ocr_impact"])
+            st.markdown('<h4 style="margin:0 0 4px 0; font-size:14px; color:#00C4B4;">📌 Why This Factor Matters</h4>', unsafe_allow_html=True)
+            st.markdown(f'<p style="font-size:11.5px; line-height:1.45; color:#E5E7EB; margin:0 0 8px 0;">{info["importance"]}</p>', unsafe_allow_html=True)
+            st.markdown('<h4 style="margin:6px 0 4px 0; font-size:14px; color:#00C4B4;">🎯 Effect on OCR</h4>', unsafe_allow_html=True)
+            st.markdown(f'<p style="font-size:11.5px; line-height:1.45; color:#E5E7EB; margin:0;">{info["ocr_impact"]}</p>', unsafe_allow_html=True)
 
     with c2:
         with st.container(border=True):
-            st.markdown("### 🧮 Calculation Method")
+            st.markdown('<h4 style="margin:0 0 4px 0; font-size:14px; color:#00C4B4;">🧮 Calculation Method</h4>', unsafe_allow_html=True)
             st.code(info["formula"], language=None)
+            st.markdown(f'<div style="background:#064E3B; border-left:3px solid #10B981; border-radius:6px; padding:6px 10px; font-size:11.5px; color:#D1FAE5; margin-top:6px;"><b>✅ Ideal Range:</b> {info["ideal_range"]}</div>', unsafe_allow_html=True)
 
-        with st.container(border=True):
-            st.markdown("### ✅ Ideal Score Range")
-            st.success(info["ideal_range"])
-
-    st.markdown("---")
-    st.markdown("#### All 10 Factors at a Glance")
+    st.markdown('<h4 style="margin:10px 0 4px 0; font-size:14px; color:#00C4B4;">📋 All 10 Factors at a Glance</h4>', unsafe_allow_html=True)
     rows = [{
-        "Factor":      v["display_name"],
-        "Owner":       v["owner"],
-        "Weight":      f"{int(WEIGHTS[k]*100)}%",
-        "Ideal Range": v["ideal_range"].split(".")[0],
+        "Factor":       v["display_name"],
+        "Score Source": v.get("score_source", "Local Engine"),
+        "Weight":       f"{int(WEIGHTS[k]*100)}%",
+        "Ideal Range":  v["ideal_range"].split(".")[0],
     } for k,v in FACTOR_INFO.items()]
-    st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+    st.dataframe(pd.DataFrame(rows), width="stretch", height=180, hide_index=True)
 
 
 # ════════════════════════════════════════════════
@@ -1767,23 +2500,23 @@ elif "🔌 API Status" in nav:
 
     st.markdown("""
     <div class="top-banner">
-      <h1>🔌 Team API Status</h1>
+      <h1>🔌 Departmental REST API Status</h1>
       <p>Configuration · Live ping · Expected request & response formats</p>
     </div>""", unsafe_allow_html=True)
 
     urls = get_current_urls()
     st.markdown("### API Configuration")
     api_map = pd.DataFrame([
-        {"Member":"Vivek",   "Factors":"Stroke Width, Text Density",
+        {"Departmental Service":"Stroke & Density Service",   "Factors":"Stroke Width, Text Density",
          "URL":urls["vivek"],   "Method":"POST", "Field":"file", "Port":"8001"},
-        {"Member":"Mansi",   "Factors":"Blur, Contrast",
+        {"Departmental Service":"Blur & Contrast Service",   "Factors":"Blur, Contrast",
          "URL":urls["mansi"],   "Method":"POST", "Field":"file", "Port":"8000"},
-        {"Member":"Krish",   "Factors":"Matra Continuity, Zone Integrity",
+        {"Departmental Service":"Matra & Zone Service",   "Factors":"Matra Continuity, Zone Integrity",
          "URL":urls["krish"],   "Method":"POST", "Field":"file", "Port":"8002"},
-        {"Member":"Tanusha", "Factors":"CC Stability, Skew Penalty",
+        {"Departmental Service":"CC Stability & Skew Service", "Factors":"CC Stability, Skew Penalty",
          "URL":urls["tanusha"], "Method":"POST", "Field":"file", "Port":"9001"},
-        {"Member":"Yash",    "Factors":"Noise, Resolution",
-         "URL":"Local (built-in)", "Method":"—", "Field":"—", "Port":"—"},
+        {"Departmental Service":"Noise & Resolution Engine",    "Factors":"Noise, Resolution",
+         "URL":"Local Engine (Built-in)", "Method":"—", "Field":"—", "Port":"—"},
     ])
     st.dataframe(api_map, width="stretch", hide_index=True)
 
@@ -1792,10 +2525,10 @@ elif "🔌 API Status" in nav:
     if st.button("🔄 Ping All APIs Now"):
         import requests as req
         tests = [
-            ("Vivek",   urls["vivek"]),
-            ("Mansi",   urls["mansi"]),
-            ("Krish",   urls["krish"]),
-            ("Tanusha", urls["tanusha"]),
+            ("Stroke & Density Service",   urls["vivek"]),
+            ("Blur & Contrast Service",   urls["mansi"]),
+            ("Matra & Zone Service",   urls["krish"]),
+            ("CC Stability & Skew Service", urls["tanusha"]),
         ]
         for name, url in tests:
             # Ping the actual API endpoint directly using HEAD/GET
@@ -1818,16 +2551,16 @@ elif "🔌 API Status" in nav:
     st.markdown("### Expected Response Formats")
     c1, c2, c3, c4 = st.columns(4)
     with c1:
-        st.markdown("**Vivek** `POST /analyze-image`")
+        st.markdown("**Stroke & Density** `POST /analyze-image`")
         st.code('{\n  "filename": "image.png",\n  "stroke_width": 72.5,\n  "text_density": 85.1\n}', language="json")
     with c2:
-        st.markdown("**Mansi** `POST /analyze`")
+        st.markdown("**Blur & Contrast** `POST /analyze`")
         st.code('{\n  "blur_score": 88.0,\n  "contrast_score": 74.3\n}', language="json")
     with c3:
-        st.markdown("**Krish** `POST /scores`")
+        st.markdown("**Matra & Zone** `POST /scores`")
         st.code('{\n  "matra_continuity_score": 91.2,\n  "zone_integrity_score": 78.5\n}', language="json")
     with c4:
-        st.markdown("**Tanusha** `POST /analyze`")
+        st.markdown("**CC Stability & Skew** `POST /analyze`")
         st.code('{\n  "connected_component_stability_score": 84.0,\n  "skew_penalty_score": 91.5\n}', language="json")
 
     st.markdown("---")

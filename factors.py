@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from typing import Dict, Any
 from scipy.ndimage import gaussian_filter1d
 from scipy.signal import find_peaks
+from ocr_engine import evaluate_ocr, TESSERACT_AVAILABLE
 
 
 # ──────────────────────────────────────────────
@@ -180,8 +181,11 @@ def noise_score(img_bgr: np.ndarray) -> Dict[str, Any]:
 def resolution_score(img_bgr: np.ndarray) -> Dict[str, Any]:
     """
     Evaluates image resolution for OCR.
-    Uses total image pixels (megapixels) instead of only one dimension.
-    Higher score = more character detail.
+    Combines:
+      1. Character/glyph height (pixels per glyph) & stroke sampling density.
+         Essential for document scans, word images, and line crops so smaller
+         images are not unfairly penalized by overall width/height.
+      2. Page-level megapixels for full-page document scans.
     """
 
     if img_bgr is None or img_bgr.size == 0:
@@ -195,33 +199,110 @@ def resolution_score(img_bgr: np.ndarray) -> Dict[str, Any]:
         }
 
     height, width = img_bgr.shape[:2]
-    megapixels = (height * width) / 1_000_000
+    megapixels = (height * width) / 1_000_000.0
 
-    # Continuous realistic saturation curve:
-    # MP >= 2.0 -> 92-96 (never flat 100)
-    # MP ~ 1.0 -> 84-88
-    # MP ~ 0.35 -> 60-70
-    # MP < 0.05 -> 20-35 (never flat 0.0 or 0.8)
+    # Page-level MP score curve (for full pages)
     mp_pow = max(0.001, megapixels) ** 0.8
     k_pow = 0.55 ** 0.8
-    score = 18.0 + 78.0 * (mp_pow / (mp_pow + k_pow))
-    score = _clamp(score, lo=16.0, hi=96.5)
+    mp_score = 18.0 + 78.0 * (mp_pow / (mp_pow + k_pow))
+    mp_score = _clamp(mp_score, lo=16.0, hi=96.5)
+
+    # Character/glyph resolution (vital for text crops and document snippets)
+    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY) if img_bgr.ndim == 3 else img_bgr
+    _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
+
+    valid_heights = []
+    for i in range(1, num_labels):
+        cw = stats[i, cv2.CC_STAT_WIDTH]
+        ch = stats[i, cv2.CC_STAT_HEIGHT]
+        carea = stats[i, cv2.CC_STAT_AREA]
+        if cw >= 0.98 * width and ch >= 0.98 * height:
+            continue
+        if ch < 3 or cw < 2 or carea < 6:
+            continue
+        aspect = cw / float(ch)
+        if aspect > 25.0 or aspect < 0.04:
+            continue
+        valid_heights.append(ch)
+
+    if not valid_heights:
+        pts = cv2.findNonZero(binary)
+        if pts is not None:
+            _, _, _, bh = cv2.boundingRect(pts)
+            if bh > 4:
+                valid_heights.append(bh)
+
+    med_glyph_h = 0.0
+    if valid_heights:
+        med_glyph_h = float(np.median(valid_heights))
+        # OCR Typographic Resolution Curve:
+        # Calibrated to Tesseract / ISO OCR standard recommendations:
+        #   h < 12 px:   Undersampled (score 25-45)
+        #   h ~ 16 px:   Marginal/Low (score 50-60)
+        #   h ~ 24 px:   Adequate/Good (score 70-80)
+        #   h ~ 32-40px: Ideal OCR resolution (score 85-92)
+        #   h >= 48 px:  Optimal detail (score 92-96)
+        h_eff = max(1.0, med_glyph_h)
+        h_norm = h_eff / 22.0
+        glyph_score = 25.0 + 71.0 * (h_norm ** 1.6 / (h_norm ** 1.6 + 1.0))
+        glyph_score = float(np.clip(glyph_score, 20.0, 96.0))
+
+        # Check stroke sampling (minimum stroke width)
+        dist = cv2.distanceTransform(binary, cv2.DIST_L2, 3)
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+        dilated = cv2.dilate(dist, kernel)
+        skeleton_mask = (dist == dilated) & (binary > 0)
+        stroke_radii = dist[skeleton_mask]
+        if len(stroke_radii) > 0:
+            med_stroke_w = float(np.median(stroke_radii)) * 2.0
+            if med_stroke_w >= 2.5:
+                glyph_score = min(96.0, glyph_score + 2.0)
+            elif med_stroke_w < 1.2:
+                glyph_score = max(20.0, glyph_score - 5.0)
+
+        # For text crops / snippets (MP < 0.25), glyph resolution is the primary metric.
+        # For full page scans (MP >= 0.25), combine glyph resolution and MP score.
+        if megapixels < 0.25:
+            final_score = glyph_score
+        else:
+            w_mp = min(0.4, (megapixels - 0.25) / 1.0)
+            final_score = (1.0 - w_mp) * glyph_score + w_mp * mp_score
+    else:
+        final_score = mp_score
+
+    final_score = _clamp(final_score, lo=16.0, hi=96.5)
+    score_rounded = round(float(final_score), 1)
+
+    if med_glyph_h > 0:
+        desc = (
+            f"Glyph height = {med_glyph_h:.0f} px ({width} × {height} px, {megapixels:.3f} MP). " +
+            (
+                "High resolution with crisp character details."
+                if score_rounded >= 75 else
+                "Moderate resolution; sufficient for OCR."
+                if score_rounded >= 55 else
+                "Low character resolution; upscaling recommended."
+            )
+        )
+    else:
+        desc = (
+            f"Image size = {width} × {height} pixels ({megapixels:.2f} MP). " +
+            (
+                "High resolution with sufficient text details."
+                if score_rounded >= 70 else
+                "Moderate resolution. OCR may have minor issues."
+                if score_rounded >= 35 else
+                "Low resolution. Capture a higher-quality image."
+            )
+        )
 
     return {
         "factor_name": "resolution_score",
-        "score": round(score, 1),
-        "status": _classify(score),
-        "description":
-            f"Image size = {width} × {height} pixels "
-            f"({megapixels:.2f} MP). " +
-            (
-                "High resolution with sufficient text details."
-                if score >= 70 else
-                "Moderate resolution. OCR may have minor issues."
-                if score >= 35 else
-                "Low resolution. Capture a higher-quality image."
-            ),
-        "raw_value": round(megapixels, 2),
+        "score": score_rounded,
+        "status": _classify(score_rounded),
+        "description": desc,
+        "raw_value": round(megapixels, 3),
         "unit": "Megapixels"
     }
 
@@ -249,6 +330,21 @@ def blur_score(img_bgr: np.ndarray) -> Dict[str, Any]:
         gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
     else:
         gray = img_bgr.copy()
+
+    # Measure sharpness at a consistent image scale. Raw Laplacian variance
+    # falls sharply when an image is upscaled, even when the interpolation
+    # preserves the same text edges. Resolution is scored separately, so that
+    # scale change should not masquerade as increased blur.
+    h, w = gray.shape[:2]
+    metric_side = 1200
+    scale = metric_side / float(max(h, w))
+    if abs(scale - 1.0) > 0.01:
+        interpolation = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
+        gray = cv2.resize(
+            gray,
+            (max(8, int(round(w * scale))), max(8, int(round(h * scale)))),
+            interpolation=interpolation,
+        )
 
     # Slight denoising to avoid noise creating fake edges
     gray = cv2.GaussianBlur(gray, (3, 3), 0)
@@ -512,9 +608,41 @@ def text_density_score(img_bgr: np.ndarray) -> Dict[str, Any]:
 
 def matra_continuity_score(img_bgr: np.ndarray) -> Dict[str, Any]:
     """
-    Self-contained MCS using the same logic as the full pipeline.
-    Fixed for handwriting and printed Hindi text.
+    Scale-normalized MCS using the same logic as the full pipeline.
+    Fixed for handwriting and printed Hindi text, including 2x/3x refinements.
     """
+    # Several measurements below use pixel-sized kernels and minimum component
+    # areas. Without normalization, an otherwise identical 3x upscale can
+    # change the score sharply. Score at a consistent line scale instead.
+    h0, w0 = img_bgr.shape[:2]
+    score_height = 350
+    if h0 != score_height and h0 > 0:
+        score_width = max(1, int(round(w0 * score_height / h0)))
+        interpolation = cv2.INTER_AREA if h0 > score_height else cv2.INTER_CUBIC
+        img_bgr = cv2.resize(img_bgr, (score_width, score_height), interpolation=interpolation)
+
+    # Digits have no Devanagari headline. Exclude recognized numeric spans
+    # from word-level Shirorekha scoring so years such as 1957 are not treated
+    # as broken Hindi words and dragged into the continuity penalty.
+    numeric_boxes = []
+    ocr_word_boxes = []
+    if TESSERACT_AVAILABLE:
+        try:
+            numeric_ocr = evaluate_ocr(img_bgr)
+            ocr_word_boxes = numeric_ocr.get("word_boxes", [])
+            for x, y, box_w, box_h, token in ocr_word_boxes:
+                if any(ch.isdigit() for ch in str(token)):
+                    left_pad = max(2, int(round(box_h * 0.9)))
+                    right_pad = max(2, int(round(box_h * 0.12)))
+                    numeric_boxes.append((
+                        max(0, int(x) - left_pad),
+                        max(0, int(y) - int(round(box_h * 0.2))),
+                        min(img_bgr.shape[1], int(x + box_w) + right_pad),
+                        min(img_bgr.shape[0], int(y + box_h + round(box_h * 0.2))),
+                    ))
+        except Exception:
+            numeric_boxes = []
+
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
     _, binary = cv2.threshold(gray, 0, 255,
                               cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
@@ -537,13 +665,17 @@ def matra_continuity_score(img_bgr: np.ndarray) -> Dict[str, Any]:
         raw_bands.append((start, h))
 
     # Merge bands close together to keep upper/lower matras united with the text line
+    # Dynamic merge gap: 0.3 × median raw band height instead of fixed 15px
     bands = []
     if raw_bands:
+        raw_heights = [b[1] - b[0] for b in raw_bands]
+        median_bh = float(np.median(raw_heights)) if raw_heights else 30.0
+        merge_gap = max(8, int(0.3 * median_bh))
         merged = [raw_bands[0]]
         for b in raw_bands[1:]:
             last_start, last_end = merged[-1]
             cur_start, cur_end = b
-            if cur_start - last_end <= 15:
+            if cur_start - last_end <= merge_gap:
                 merged[-1] = (last_start, cur_end)
             else:
                 merged.append(b)
@@ -568,13 +700,26 @@ def matra_continuity_score(img_bgr: np.ndarray) -> Dict[str, Any]:
         band_patch = binary[r0:r1, :]
         search_top = int(band_h * 0.15)
         search_bot = max(search_top + 1, int(band_h * 0.45))
-        row_proj = np.sum(band_patch[search_top:search_bot, :] > 0, axis=1)
+        # Locate the headline from horizontal evidence instead of raw ink.
+        # Raw projection can select vertical glyph strokes, shifting the
+        # scoring band away from the actual Shirorekha in blurred scans.
+        search_patch = (band_patch[search_top:search_bot, :] > 0).astype(np.uint8)
+        support_k = max(3, int(round(band_h * 0.025)))
+        horizontal_search = cv2.morphologyEx(
+            search_patch,
+            cv2.MORPH_OPEN,
+            np.ones((1, support_k), np.uint8),
+        )
+        row_proj = np.sum(horizontal_search, axis=1)
         if len(row_proj) == 0:
             continue
         peak_y = search_top + int(np.argmax(row_proj))
 
-        y1 = max(0, peak_y - 2)
-        y2 = min(band_h, peak_y + 3)
+        # Keep the headline zone narrow. A broad band includes upper glyph
+        # strokes and can make a genuinely broken Shirorekha look continuous.
+        h_rad = max(3, int(band_h * 0.08))
+        y1 = max(0, peak_y - h_rad)
+        y2 = min(band_h, peak_y + h_rad + 1)
         shiro_zone = band_patch[y1:y2, :]
 
         upper_zone   = band_patch[:search_top, :]
@@ -582,31 +727,108 @@ def matra_continuity_score(img_bgr: np.ndarray) -> Dict[str, Any]:
         middle_zone  = band_patch[search_bot:max(search_bot + 1, int(band_h * 0.70)), :]
         full_line    = band_patch
 
-        # ── SCS: Shirorekha Continuity Score ────────────────────────
+        # ── SCS: Shirorekha Continuity Score (Word-Aware & Scale-Invariant) ──
         if shiro_zone.size > 0:
-            shiro_strip = (shiro_zone > 0).any(axis=0)
+            # Retain horizontal headline strokes and reject isolated vertical
+            # glyph ink that happens to cross the headline row. This is what
+            # previously masked breaks inside words in small/blurred scans.
+            horizontal_k = max(3, int(round(band_h * 0.02)))
+            horizontal_ink = cv2.morphologyEx(
+                (shiro_zone > 0).astype(np.uint8),
+                cv2.MORPH_OPEN,
+                np.ones((1, horizontal_k), np.uint8),
+            )
+            shiro_strip = (horizontal_ink > 0).any(axis=0)
+            # Do not close gaps before scoring: even one-pixel breaks should
+            # remain measurable after refinement. The soft gap penalty below
+            # keeps isolated scan noise from overwhelming the overall score.
             body_strip = (middle_zone > 0).any(axis=0)
-            word_mask = cv2.dilate(body_strip.astype(np.uint8)[None, :], np.ones((1, 5), np.uint8))[0] > 0
-            word_cols = np.where(word_mask)[0]
-            if len(word_cols) < 5:
+
+            # Adaptive word dilation proportional to line height —
+            # connects glyph body columns into word-level regions
+            # Bridge small inter-glyph body gaps within words while keeping
+            # the larger blanks between words out of the scored spans.
+            _k_word = max(3, int(band_h * 0.18))
+            word_mask = cv2.dilate(body_strip.astype(np.uint8)[None, :],
+                                   np.ones((1, _k_word), np.uint8))[0] > 0
+
+            # Segment word regions from dilated body mask
+            _in_w = False; _ws = 0; _words = []
+            for _x in range(w):
+                if word_mask[_x] and not _in_w:
+                    _in_w = True; _ws = _x
+                elif not word_mask[_x] and _in_w:
+                    _in_w = False
+                    if _x - _ws >= 8:
+                        _words.append((_ws, _x))
+            if _in_w and (w - _ws) >= 8:
+                _words.append((_ws, w))
+
+            # Morphological dilation can merge neighboring Hindi words, which
+            # makes the blank word spaces look like Shirorekha breaks. Prefer
+            # Tesseract's per-word boxes when available, while omitting digits.
+            measured_words = []
+            for x, y, box_w, box_h, token in ocr_word_boxes:
+                if any(ch.isdigit() for ch in str(token)):
+                    continue
+                if y >= r1 or y + box_h <= r0:
+                    continue
+                word_left = max(0, int(x))
+                word_right = min(w, int(x + box_w))
+                token = str(token).strip()
+                punct_pad = max(2, int(round(box_h * 0.30)))
+                if token.startswith(("'", '"', "‘", "“", "`")):
+                    word_left = min(word_right, word_left + punct_pad)
+                if token.endswith(("'", '"', "’", "”")):
+                    word_right = max(word_left, word_right - punct_pad)
+                if word_right - word_left >= 8:
+                    measured_words.append((word_left, word_right))
+            if measured_words:
+                _words = measured_words
+
+            # Drop any detected word span that overlaps a numeric token. This
+            # also handles a number joined to nearby punctuation by OCR layout.
+            _words = [
+                (_ws, _we) for _ws, _we in _words
+                if not any(
+                    ny0 < r1 and ny1 > r0
+                    and nx0 < _we and nx1 > _ws
+                    for nx0, ny0, nx1, ny1 in numeric_boxes
+                )
+            ]
+
+            if not _words:
                 scs = 50.0
             else:
-                shiro_in_words = shiro_strip[word_cols]
-                coverage = float(shiro_in_words.mean())
-                runs = []
-                curr = 0
-                for val in shiro_strip:
-                    if val:
-                        curr += 1
-                    else:
-                        if curr > 0:
-                            runs.append(curr)
-                        curr = 0
-                if curr > 0:
-                    runs.append(curr)
-                mean_run = float(np.mean(runs)) if runs else 0.0
-                run_factor = min(1.0, mean_run / 18.0)
-                scs = float(np.clip(coverage * 60.0 * run_factor + min(40.0, mean_run * 1.5), 0, 100))
+                _word_scs = []
+                for _ws, _we in _words:
+                    # Score only the actual text extent. Spaces, OCR box
+                    # padding, and detached punctuation are not missing
+                    # Shirorekha and must not count as continuity failures.
+                    _text_cols = body_strip[_ws:_we]
+                    if not _text_cols.any():
+                        continue
+                    _local_text_x = np.flatnonzero(_text_cols)
+                    _word_left = _ws + int(_local_text_x[0])
+                    _word_right = _ws + int(_local_text_x[-1]) + 1
+                    _word_head = shiro_strip[_word_left:_word_right]
+                    _coverage_score = float(_word_head.mean() * 100.0)
+
+                    # Count sustained empty spans between horizontal headline
+                    # fragments within a word. These are exactly the breaks
+                    # that body-column-only coverage can miss when the gap is
+                    # between glyph strokes. Word bounds exclude inter-word
+                    # spaces; tiny threshold dips are tolerated.
+                    _headline_x = np.flatnonzero(_word_head)
+                    _gap_lengths = np.diff(_headline_x) - 1 if _headline_x.size > 1 else np.array([], dtype=np.int32)
+                    _gap_min = max(3, int(round(band_h * 0.03)))
+                    _broken_gaps = [int(gap_len) for gap_len in _gap_lengths if gap_len >= _gap_min]
+                    _break_penalty = sum(5.0 + min(10.0, gap_len * 0.4) for gap_len in _broken_gaps)
+                    _word_scs.append(float(np.clip(_coverage_score - min(20.0, _break_penalty), 0.0, 100.0)))
+                if not _word_scs:
+                    scs = 50.0
+                else:
+                    scs = float(np.mean(_word_scs))
         else:
             scs = 50.0
 
@@ -669,11 +891,11 @@ def matra_continuity_score(img_bgr: np.ndarray) -> Dict[str, Any]:
             bs = 50.0
 
         # ── MCS formula — Devanagari OCR weighted ────────────────────
-        line_mcs = (0.65 * scs +
-            0.15 * mvs_upper +
-            0.10 * mvs_lower +
-            0.05 * bs +
-            0.05 * rlr)
+        # Matra continuity is specifically the Shirorekha above text. Keep
+        # unrelated lower/upper-zone visibility and baseline/run metrics out
+        # of this factor so numerals, whitespace, and other marks do not
+        # lower the continuity score.
+        line_mcs = scs
         band_scores.append(float(np.clip(line_mcs, 0, 100)))
 
     if not band_scores:
@@ -746,10 +968,13 @@ def zone_integrity_score(img_bgr: np.ndarray) -> Dict[str, Any]:
     if start is not None:
         raw_bands.append((start, h))
 
-    # Merge nearby bands within 15px to preserve unified line structure
+    # Merge nearby bands — dynamic gap based on median band height
+    raw_heights_z = [b[1] - b[0] for b in raw_bands] if raw_bands else [30]
+    median_bh_z = float(np.median(raw_heights_z))
+    merge_gap_z = max(8, int(0.3 * median_bh_z))
     merged = [raw_bands[0]] if raw_bands else []
     for b in raw_bands[1:]:
-        if b[0] - merged[-1][1] <= 15:
+        if b[0] - merged[-1][1] <= merge_gap_z:
             merged[-1] = (merged[-1][0], b[1])
         else:
             merged.append(b)
@@ -768,23 +993,39 @@ def zone_integrity_score(img_bgr: np.ndarray) -> Dict[str, Any]:
     def score_zone(patch, is_modifier=False):
         if patch.size == 0 or patch.sum() == 0:
             return 80.0 if is_modifier else 40.0
-        n, _, stats, _ = cv2.connectedComponentsWithStats(patch, connectivity=8)
+        n, lbl, stats, _ = cv2.connectedComponentsWithStats(patch, connectivity=8)
         if n <= 1:
             return 80.0 if is_modifier else 40.0
 
         areas = stats[1:, cv2.CC_STAT_AREA]
         valid = np.sum(areas >= 8)
-        noise = np.sum(areas < 6)
-        total = len(areas)
 
+        # Stem connectivity check: a sub-6px CC that is vertically adjacent
+        # to a larger CC is a severed stem fragment, not noise.
+        patch_h, patch_w = patch.shape
+        noise_count = 0
+        for ci in range(1, n):
+            if stats[ci, cv2.CC_STAT_AREA] >= 6:
+                continue
+            # Check if this tiny CC touches the top or bottom edge of the zone
+            # (meaning it's a stem severed by the horizontal partition)
+            cy = stats[ci, cv2.CC_STAT_TOP]
+            ch = stats[ci, cv2.CC_STAT_HEIGHT]
+            touches_edge = (cy <= 1) or (cy + ch >= patch_h - 1)
+            if touches_edge:
+                continue  # likely a severed stem, not noise
+            noise_count += 1
+
+        total = len(areas)
         clean_ratio = valid / max(1, total)
-        noise_ratio = noise / max(1, total)
+        noise_ratio = noise_count / max(1, total)
 
         dist = cv2.distanceTransform(patch, cv2.DIST_L2, 3)
         nz = dist[dist > 0]
         cov = (nz.std() / nz.mean()) if len(nz) >= 5 and nz.mean() > 0 else 0.4
 
-        score = 100.0 * clean_ratio - (noise_ratio * 40.0) - max(0.0, (cov - 0.4) * 50.0)
+        # Softened noise penalty: 20× instead of 40× to prevent catastrophic drops
+        score = 100.0 * clean_ratio - (noise_ratio * 20.0) - max(0.0, (cov - 0.4) * 50.0)
         return float(np.clip(score, 10.0, 100.0))
 
     line_scores = []
@@ -828,21 +1069,22 @@ def zone_integrity_score(img_bgr: np.ndarray) -> Dict[str, Any]:
 def connected_component_stability_score(img_bgr: np.ndarray) -> Dict[str, Any]:
     """
     Measures how uniform/stable the detected character (connected
-    component) sizes are. Stable, well-segmented text has components
-    of fairly consistent area; noisy or broken text produces a wide
-    spread of component sizes.
+    component) sizes are.
 
-    Method:
-      1. Binarise (Otsu).
-      2. Find connected components, drop very tiny noise specks
-         (< 4 px area) and the background label.
-      3. Compute coefficient of variation (CV = std/mean) of
-         component areas.
-      4. Score = clamp(100 − CV*40, 0, 100)
-         Lower CV (more uniform components) → higher score.
+    Devanagari-aware approach:
+      1. Binarise (Otsu), find connected components.
+      2. Compute median character height from all valid CCs.
+      3. Classify CCs into body-class (height >= 40% of median) and
+         modifier-class (matras, bindus, small marks).
+      4. Compute CV only on body-class CC areas — this avoids penalising
+         the natural size variation between character bodies and small
+         modifiers that is inherent to Devanagari typography.
+      5. A small penalty is added if the modifier-to-body ratio is
+         abnormally high (suggesting fragmentation/damage).
     """
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
     _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    h_img, w_img = binary.shape
 
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
     areas = stats[1:, cv2.CC_STAT_AREA]
@@ -851,33 +1093,73 @@ def connected_component_stability_score(img_bgr: np.ndarray) -> Dict[str, Any]:
 
     # Filter out isolated 1-3px noise dots while retaining real text glyphs and matras
     valid_mask = (areas >= 8) | ((heights >= 3) & (widths >= 3) & (areas >= 4))
-    areas = areas[valid_mask]
 
-    if len(areas) < 2:
+    # Also filter out page-spanning borders
+    border_mask = (widths >= 0.95 * w_img) & (heights >= 0.95 * h_img)
+    valid_mask = valid_mask & ~border_mask
+
+    valid_areas = areas[valid_mask]
+    valid_heights = heights[valid_mask]
+
+    if len(valid_areas) < 1:
         return {
             "factor_name": "connected_component_stability_score",
             "score": 50.0,
             "status": "Average",
             "description": "Not enough text components detected to evaluate stability.",
-            "raw_value": len(areas),
+            "raw_value": 0,
+            "unit": "components",
+        }
+    if len(valid_areas) == 1:
+        return {
+            "factor_name": "connected_component_stability_score",
+            "score": 95.0,
+            "status": "Excellent",
+            "description": "Single unified word component under intact headline.",
+            "raw_value": 1,
             "unit": "components",
         }
 
-    mean_area = float(np.mean(areas))
-    std_area  = float(np.std(areas))
-    cv_val    = std_area / mean_area if mean_area > 0 else 0
+    # Separate body-class from modifier-class using height
+    median_h = float(np.median(valid_heights))
+    body_threshold = max(4.0, 0.40 * median_h)
 
-    score = _clamp(100.0 - max(0.0, cv_val - 0.35) * 45.0)
+    body_mask = valid_heights >= body_threshold
+    body_areas = valid_areas[body_mask]
+    modifier_areas = valid_areas[~body_mask]
+
+    if len(body_areas) < 2:
+        # Not enough body CCs — fall back to all valid
+        body_areas = valid_areas
+
+    mean_area = float(np.mean(body_areas))
+    std_area = float(np.std(body_areas))
+    cv_val = std_area / mean_area if mean_area > 0 else 0
+
+    # Base score from body-class CV
+    score = 100.0 - max(0.0, cv_val - 0.35) * 45.0
+
+    # Small penalty for abnormally high modifier-to-body ratio
+    # (suggests fragmentation / damage rather than natural modifiers)
+    if len(body_areas) > 0 and len(modifier_areas) > 0:
+        mod_ratio = len(modifier_areas) / len(body_areas)
+        if mod_ratio > 3.0:
+            # Too many tiny fragments relative to body CCs
+            frag_penalty = min(15.0, (mod_ratio - 3.0) * 3.0)
+            score -= frag_penalty
+
+    score = _clamp(score)
     return {
         "factor_name": "connected_component_stability_score",
         "score": round(score, 1),
         "status": _classify(score),
-        "description": f"{len(areas)} components detected, size CV = {cv_val:.2f}. "
+        "description": f"{len(valid_areas)} components ({len(body_areas)} body, "
+                       f"{len(modifier_areas)} modifier), body CV = {cv_val:.2f}. "
                        + ("Character sizes very consistent — clean segmentation." if score >= 70
                           else "Moderate variation in character sizes." if score >= 45
                           else "Highly inconsistent character sizes — likely noise or broken glyphs."),
         "raw_value": round(cv_val, 3),
-        "unit": "coefficient of variation",
+        "unit": "coefficient of variation (body-class only)",
     }
 
 
@@ -886,15 +1168,116 @@ def connected_component_stability_score(img_bgr: np.ndarray) -> Dict[str, Any]:
 # TANUSHA — Skew Penalty Score
 # ──────────────────────────────────────────────
 
+def _detect_skew_angle(img_bgr: np.ndarray, search_range: float = 20.0) -> float:
+    """
+    Robust document skew angle detector using projection profile variance
+    on morphologically connected text baselines/shirorekha with margin trimming
+    and adaptive binarization fallback.
+    Returns angle in degrees (positive or negative, magnitude <= search_range).
+    """
+    if img_bgr is None or img_bgr.size == 0:
+        return 0.0
+
+    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY) if img_bgr.ndim == 3 else img_bgr.copy()
+    h, w = gray.shape[:2]
+
+    if h < 15 or w < 15:
+        return 0.0
+
+    # 1. Margin trimming: exclude outer 3% (min 4px, max 25px) to eliminate scanner/box/canvas borders
+    pad_y = max(4, min(25, int(h * 0.03)))
+    pad_x = max(4, min(25, int(w * 0.03)))
+    if h > 2 * pad_y + 10 and w > 2 * pad_x + 10:
+        crop = gray[pad_y:h - pad_y, pad_x:w - pad_x]
+    else:
+        crop = gray
+    ch, cw = crop.shape[:2]
+
+    # 2. Rescale for fast and robust angle search if crop is large
+    scale = min(1.0, 600.0 / max(ch, cw))
+    if scale < 1.0:
+        proc = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    else:
+        proc = crop.copy()
+    ph, pw = proc.shape[:2]
+
+    # 3. Robust Binarization:
+    _, bin_otsu = cv2.threshold(proc, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    otsu_ratio = np.mean(bin_otsu > 0)
+
+    # If Otsu ratio is outside standard text ratio [0.02, 0.45], fallback to adaptive threshold
+    if 0.02 <= otsu_ratio <= 0.45:
+        bin_img = bin_otsu
+    else:
+        bin_adapt = cv2.adaptiveThreshold(
+            proc, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 31, 10
+        )
+        adapt_ratio = np.mean(bin_adapt > 0)
+        if adapt_ratio > 0.5:
+            bin_adapt = cv2.bitwise_not(bin_adapt)
+        bin_img = bin_adapt
+
+    # 4. Clean isolated noise specks (area < 4)
+    nb_components, output, stats, _ = cv2.connectedComponentsWithStats(bin_img, connectivity=8)
+    if nb_components > 1:
+        sizes = stats[1:, -1]
+        cleaned = np.zeros(output.shape, dtype=np.uint8)
+        for i in range(len(sizes)):
+            if sizes[i] >= 4:
+                cleaned[output == i + 1] = 255
+    else:
+        cleaned = bin_img
+
+    # 5. Connect text horizontally (words & Shirorekha)
+    k_w = max(9, int(pw * 0.03))
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (k_w, 2))
+    morphed = cv2.dilate(cleaned, kernel, iterations=1)
+
+    # 6. Projection Profile Variance search
+    s_range = max(15.0, min(30.0, search_range))
+
+    def profile_score(angle):
+        M = cv2.getRotationMatrix2D((pw / 2.0, ph / 2.0), angle, 1.0)
+        rot = cv2.warpAffine(morphed, M, (pw, ph), flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+        proj = np.sum(rot > 0, axis=1, dtype=np.float64)
+        diffs = np.diff(proj)
+        return float(np.sum(diffs ** 2))
+
+    # Coarse search: 0.5° steps
+    angles_coarse = np.arange(-s_range, s_range + 0.5, 0.5)
+    best_coarse = 0.0
+    max_score = -1.0
+    for a in angles_coarse:
+        sc = profile_score(a)
+        if sc > max_score:
+            max_score = sc
+            best_coarse = a
+
+    # Fine search: 0.1° steps around best_coarse
+    angles_fine = np.arange(best_coarse - 0.6, best_coarse + 0.61, 0.1)
+    best_angle = best_coarse
+    for a in angles_fine:
+        sc = profile_score(a)
+        if sc > max_score:
+            max_score = sc
+            best_angle = a
+
+    # For straight images where variance is virtually flat around 0 (within 0.2°), snap to 0.0
+    if abs(best_angle) <= 0.2:
+        score_0 = profile_score(0.0)
+        if max_score > 0 and score_0 / max_score >= 0.98:
+            best_angle = 0.0
+
+    return float(round(best_angle, 2))
+
+
 def skew_penalty_score(img_bgr: np.ndarray) -> Dict[str, Any]:
     """
-    Estimates the skew (rotation) angle of text lines using Hough Line Transform
-    on prominent text edges/baselines (and Shirorekha in Devanagari).
-    If no lines are detected (e.g. single character or isolated glyph), skew is 0.0°.
+    Estimates the skew (rotation) angle of text lines using projection profile
+    variance on morphologically connected text baselines/shirorekha.
+    If no skew is detected, skew is 0.0°.
     Score = clamp(100 − skew_deg * 6, 0, 100).
     """
-    import math
-
     if img_bgr is None or img_bgr.size == 0:
         return {
             "factor_name": "skew_penalty_score",
@@ -905,34 +1288,8 @@ def skew_penalty_score(img_bgr: np.ndarray) -> Dict[str, Any]:
             "unit": "° skew angle",
         }
 
-    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY) if img_bgr.ndim == 3 else img_bgr.copy()
-    edges = cv2.Canny(gray, 50, 150, apertureSize=3)
-
-    lines = cv2.HoughLinesP(edges, 1, np.pi / 180, threshold=40, minLineLength=25, maxLineGap=10)
-    if lines is None or len(lines) == 0:
-        lines = cv2.HoughLinesP(edges, 1, np.pi / 180, threshold=20, minLineLength=15, maxLineGap=5)
-
-    skew_deg = 0.0
-    if lines is not None and len(lines) > 0:
-        angles = []
-        for l in lines:
-            x1, y1, x2, y2 = l.flatten()[:4]
-            dx = float(x2 - x1)
-            dy = float(y2 - y1)
-            if dx == 0 and dy == 0:
-                continue
-            deg = math.degrees(math.atan2(dy, dx))
-            # Text lines are predominantly horizontal: normalise to [-45, 45]
-            if abs(deg) <= 45:
-                angles.append(deg)
-            elif deg > 45:
-                angles.append(deg - 90)
-            elif deg < -45:
-                angles.append(deg + 90)
-        if len(angles) >= 2:
-            skew_deg = abs(float(np.median(angles)))
-        elif len(angles) == 1:
-            skew_deg = abs(float(angles[0]))
+    signed_angle = float(_detect_skew_angle(img_bgr))
+    skew_deg = float(abs(signed_angle))
 
     if skew_deg > 45:
         skew_deg = 90 - skew_deg
@@ -943,10 +1300,12 @@ def skew_penalty_score(img_bgr: np.ndarray) -> Dict[str, Any]:
         "score": round(score, 1),
         "status": _classify(score),
         "description": f"Estimated skew = {skew_deg:.2f}°. "
-                       + ("Image is well-aligned." if score >= 70
-                          else "Slight tilt detected." if score >= 45
+                       + ("Image is well-aligned." if score >= 80
+                          else "Slight tilt detected." if score >= 60
+                          else "Moderate skew — deskew recommended." if score >= 40
                           else "Significant skew — deskew before OCR."),
         "raw_value": round(skew_deg, 2),
+        "signed_angle": round(signed_angle, 2),
         "unit": "° skew angle",
     }
 
@@ -1171,9 +1530,6 @@ def generate_recommendations(results: Dict[str, Any]) -> list:
     blur_raw = results.get("blur_score", {}).get("raw_value", 0.0)
     noise_raw = results.get("noise_score", {}).get("raw_value", 0.0)
     res_raw = results.get("resolution_score", {}).get("raw_value", 0.0)
-    matra_raw = results.get("matra_continuity_score", {}).get("raw_value", 0.0)
-    zone_raw = results.get("zone_integrity_score", {}).get("raw_value", 0.0)
-
     # Blur + Noise low
     if blur_score < 45 and noise_score < 45:
         recs.append(
@@ -1195,33 +1551,15 @@ def generate_recommendations(results: Dict[str, Any]) -> list:
             f"A higher resolution scan or preprocessing (like binarization) is strongly recommended."
         )
 
-    # ── 2. Identify Top 3 Weakest Factors ──
-    # Sort factors present in results by their score ascending
+    # ── 2. Include every factor below Excellent (81), including Good scores ──
     factor_scores = []
     for key in RECOMMENDATIONS_CONFIG.keys():
         if key in results:
             factor_scores.append((key, results[key]["score"]))
-            
-    # Sort ascending: lowest score first
-    factor_scores.sort(key=lambda x: x[1])
-    weakest_keys = [x[0] for x in factor_scores[:3]]
+    # Scores below 81 get a factor-specific recommendation; Excellent factors do not.
+    factor_scores.sort(key=lambda item: item[1])
 
-    # ── 3. Identify Target Keys for Recommendations ──
-    # Keys below threshold or inside the weakest 3
-    target_keys = set()
-    for key, cfg in RECOMMENDATIONS_CONFIG.items():
-        if key in results:
-            if results[key]["score"] < cfg["threshold"] or key in weakest_keys:
-                target_keys.add(key)
-
-    # Sort target keys by priority descending: (threshold - score) * weight
-    prioritized_keys = list(target_keys)
-    prioritized_keys.sort(
-        key=lambda k: (RECOMMENDATIONS_CONFIG[k]["threshold"] - results[k]["score"]) * WEIGHTS[k],
-        reverse=True
-    )
-
-    # ── 4. Generate Warning/Tip Recommendations (only if score < 81) ──
+    # ── 3. Generate specific recommendations for factors that need work ──
     warning_recs = []
     
     # Helper to find the matched range adjective and advice
@@ -1232,12 +1570,11 @@ def generate_recommendations(results: Dict[str, Any]) -> list:
                 return adj, adv
         return cfg["advice_ranges"][-1][1], cfg["advice_ranges"][-1][2]
 
-    for key in prioritized_keys:
-        score = results[key]["score"]
-        if score >= 81.0:
-            continue
-            
+    for key, score in factor_scores:
         cfg = RECOMMENDATIONS_CONFIG[key]
+        action_threshold = max(81.0, float(cfg["threshold"]))
+        if score >= action_threshold:
+            continue
         display = DISPLAY_NAMES.get(key, key)
         raw_val = results[key].get("raw_value", 0.0)
         adj, advice = get_range_info(key, score)
@@ -1248,35 +1585,10 @@ def generate_recommendations(results: Dict[str, Any]) -> list:
         )
         warning_recs.append(warn_str)
 
-    # ── 5. Generate Positive Acknowledgements ──
-    positive_recs = []
-    for key, cfg in RECOMMENDATIONS_CONFIG.items():
-        if key in results:
-            score = results[key]["score"]
-            display = DISPLAY_NAMES.get(key, key)
-            raw_val = results[key].get("raw_value", 0.0)
-            
-            if score >= 81.0:
-                if key in weakest_keys:
-                    # Excellent, but still one of the top-weakest! Include a constructive tip.
-                    adj, advice = get_range_info(key, score)
-                    pos_str = (
-                        f"✅ **Excellent {display}** ({score}/100) — no action needed. "
-                        f"({display} is among your lowest scores; {cfg['raw_name']} is {raw_val}{cfg['units']}. Tip to optimize further: {advice})"
-                    )
-                else:
-                    pos_str = f"✅ **Excellent {display}** ({score}/100) — no action needed. {cfg['positive']}"
-                positive_recs.append((pos_str, score))
-
-    # Sort positives by score descending (highest-scoring positive first)
-    positive_recs.sort(key=lambda x: x[1], reverse=True)
-    positive_recs_str = [x[0] for x in positive_recs]
-
-    # Combine all recommendations
+    # Keep only actionable items; successful results use one green summary.
     recs.extend(warning_recs)
-    recs.extend(positive_recs_str)
     
     if not recs:
-        recs.append("✅ All factors are within acceptable ranges. Image looks ready for OCR!")
+        recs.append("✅ No recommendations needed — all quality factors are good. Your image is ready for OCR!")
         
     return recs

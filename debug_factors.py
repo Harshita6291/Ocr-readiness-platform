@@ -619,7 +619,17 @@ def debug_skew_penalty(img_bgr: np.ndarray) -> Tuple[np.ndarray, Dict[str, Any]]
 
     angles = []
     line_records = []
-    skew_deg = 0.0
+
+    # Get true skew angle using robust projection profile variance
+    try:
+        from factors import _detect_skew_angle
+        true_angle = _detect_skew_angle(bgr)
+    except Exception:
+        true_angle = 0.0
+
+    skew_deg = abs(true_angle)
+    if skew_deg > 45:
+        skew_deg = 90 - skew_deg
 
     if lines is not None and len(lines) > 0:
         for l in lines:
@@ -639,14 +649,6 @@ def debug_skew_penalty(img_bgr: np.ndarray) -> Tuple[np.ndarray, Dict[str, Any]]
             angles.append(norm_deg)
             line_records.append((x1, y1, x2, y2, norm_deg))
 
-        if len(angles) >= 2:
-            skew_deg = abs(float(np.median(angles)))
-        elif len(angles) == 1:
-            skew_deg = abs(float(angles[0]))
-
-    if skew_deg > 45:
-        skew_deg = 90 - skew_deg
-
     score = float(np.clip(100.0 - skew_deg * 6.0, 0, 100))
     status = "Excellent" if score >= 81 else "Good" if score >= 61 else "Average" if score >= 41 else "Poor"
 
@@ -658,7 +660,7 @@ def debug_skew_penalty(img_bgr: np.ndarray) -> Tuple[np.ndarray, Dict[str, Any]]
     vis[edge_mask] = [80, 80, 80]
 
     # Draw Hough lines
-    med_angle = float(np.median(angles)) if angles else 0.0
+    med_angle = true_angle if abs(true_angle) > 0.05 else (float(np.median(angles)) if angles else 0.0)
     for x1, y1, x2, y2, norm_deg in line_records:
         dev = abs(norm_deg - med_angle)
         if dev <= 2.5:

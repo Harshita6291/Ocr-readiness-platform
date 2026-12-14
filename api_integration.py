@@ -63,12 +63,12 @@ def _parse_mansi(data):
     raw = _normalize(data.get("blur_score"))
     if raw is not None:
         blur_result = {"factor_name":"blur_score","score":round(raw,1),
-            "status":_classify(raw),"description":f"Blur from Mansi API: {raw:.1f}",
+            "status":_classify(raw),"description":f"Blur evaluated via REST service: {raw:.1f}",
             "source":"mansi_api","raw_value":data.get("blur_score"),"unit":""}
     raw = _normalize(data.get("contrast_score"))
     if raw is not None:
         contrast_result = {"factor_name":"contrast_score","score":round(raw,1),
-            "status":_classify(raw),"description":f"Contrast from Mansi API: {raw:.1f}",
+            "status":_classify(raw),"description":f"Contrast evaluated via REST service: {raw:.1f}",
             "source":"mansi_api","raw_value":data.get("contrast_score"),"unit":""}
     return blur_result, contrast_result
 
@@ -77,12 +77,12 @@ def _parse_krish(data):
     raw = _normalize(data.get("matra_continuity_score"))
     if raw is not None:
         matra_result = {"factor_name":"matra_continuity_score","score":round(raw,1),
-            "status":_classify(raw),"description":f"Matra from Krish API: {raw:.1f}",
+            "status":_classify(raw),"description":f"Matra continuity via REST service: {raw:.1f}",
             "source":"krish_api","raw_value":data.get("matra_continuity_score"),"unit":""}
     raw = _normalize(data.get("zone_integrity_score"))
     if raw is not None:
         zone_result = {"factor_name":"zone_integrity_score","score":round(raw,1),
-            "status":_classify(raw),"description":f"Zone from Krish API: {raw:.1f}",
+            "status":_classify(raw),"description":f"Zone integrity via REST service: {raw:.1f}",
             "source":"krish_api","raw_value":data.get("zone_integrity_score"),"unit":""}
     return matra_result, zone_result
 
@@ -94,7 +94,7 @@ def _parse_vivek(data):
             "factor_name": "stroke_width_score",
             "score": round(raw, 1),
             "status": _classify(raw),
-            "description": f"Stroke from Vivek API: {raw:.1f}",
+            "description": f"Stroke width via REST service: {raw:.1f}",
             "source": "vivek_api",
             "raw_value": data.get("stroke_raw_value", data.get("stroke_width")),
             "unit": data.get("stroke_unit", "ratio"),
@@ -106,7 +106,7 @@ def _parse_vivek(data):
             "factor_name": "text_density_score",
             "score": round(raw_td, 1),
             "status": _classify(raw_td),
-            "description": f"Density from Vivek API: {raw_td:.1f}",
+            "description": f"Text density via REST service: {raw_td:.1f}",
             "source": "vivek_api",
             "raw_value": data.get("density_raw_value", data.get("text_density")),
             "unit": data.get("density_unit", "% text coverage"),
@@ -119,12 +119,12 @@ def _parse_tanusha(data):
     raw = _normalize(data.get("connected_component_stability_score"))
     if raw is not None:
         ccs_result = {"factor_name":"connected_component_stability_score","score":round(raw,1),
-            "status":_classify(raw),"description":f"CC Stability from Tanusha API: {raw:.1f}",
+            "status":_classify(raw),"description":f"CC stability via REST service: {raw:.1f}",
             "source":"tanusha_api","raw_value":data.get("connected_component_stability_score"),"unit":""}
     raw = _normalize(data.get("skew_penalty_score"))
     if raw is not None:
         skew_result = {"factor_name":"skew_penalty_score","score":round(raw,1),
-            "status":_classify(raw),"description":f"Skew from Tanusha API: {raw:.1f}",
+            "status":_classify(raw),"description":f"Skew penalty via REST service: {raw:.1f}",
             "source":"tanusha_api","raw_value":data.get("skew_penalty_score"),"unit":""}
     return ccs_result, skew_result
 
@@ -155,8 +155,25 @@ def call_all_team_apis(img_bgr, local_results):
     data = _post_image(urls["krish"], img_bgr)
     if data is not None:
         matra_r, zone_r = _parse_krish(data)
-        if matra_r: merged["matra_continuity_score"] = matra_r; status["matra_continuity_score"] = "api ✅ Krish"
-        else:       status["matra_continuity_score"]  = "local ⚡ (Krish returned unexpected format)"
+        if matra_r:
+            local_matra = local_results.get("matra_continuity_score", {})
+            local_score = _normalize(local_matra.get("score")) if isinstance(local_matra, dict) else None
+            api_score = _normalize(matra_r.get("score"))
+            # Keep Matra scores comparable across the original and resized
+            # refinement images. The local scorer normalizes scale before
+            # measuring headline continuity; the remote API may use a different
+            # pixel scale and otherwise create a false before/after drop.
+            if local_score is not None:
+                merged["matra_continuity_score"] = local_matra
+                if api_score is not None and abs(api_score - local_score) > 12.0:
+                    status["matra_continuity_score"] = f"local ⚡ (scale-normalized; Krish differs by {abs(api_score - local_score):.1f})"
+                else:
+                    status["matra_continuity_score"] = "local ✅ scale-normalized"
+            else:
+                merged["matra_continuity_score"] = matra_r
+                status["matra_continuity_score"] = "api ✅ Krish"
+        else:
+            status["matra_continuity_score"] = "local ⚡ (Krish returned unexpected format)"
         if zone_r:  merged["zone_integrity_score"]    = zone_r;  status["zone_integrity_score"]   = "api ✅ Krish"
         else:       status["zone_integrity_score"]    = "local ⚡ (Krish returned unexpected format)"
     else:

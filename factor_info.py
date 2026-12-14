@@ -7,7 +7,8 @@ Updated to 100% match the algorithmic implementation in factors.py.
 FACTOR_INFO = {
     "noise_score": {
         "display_name": "Noise Score",
-        "owner": "Yash",
+        "owner": "Local Engine",
+        "score_source": "Local Engine (Built-in)",
         "definition": (
             "Image noise refers to random high-frequency variations in brightness or color, "
             "typically caused by sensor ISO grain, low lighting, or compression artifacts. "
@@ -37,7 +38,8 @@ FACTOR_INFO = {
 
     "resolution_score": {
         "display_name": "Resolution Score",
-        "owner": "Yash",
+        "owner": "Local Engine",
+        "score_source": "Local Engine (Built-in)",
         "definition": (
             "Resolution describes the total pixel detail available across the image, "
             "measured in total Megapixels (MP = height × width / 1,000,000). Rather than evaluating "
@@ -66,7 +68,8 @@ FACTOR_INFO = {
 
     "blur_score": {
         "display_name": "Blur Score",
-        "owner": "Mansi",
+        "owner": "REST Service",
+        "score_source": "REST Microservice (Port 8000)",
         "definition": (
             "Blur represents loss of edge sharpness caused by optical defocus, camera motion shake, "
             "or lossy compression. It manifests as soft, wide transition gradients between text strokes "
@@ -93,7 +96,8 @@ FACTOR_INFO = {
 
     "contrast_score": {
         "display_name": "Contrast Score",
-        "owner": "Mansi",
+        "owner": "REST Service",
+        "score_source": "REST Microservice (Port 8000)",
         "definition": (
             "Contrast measures the luminance separation between foreground text ink and the background paper. "
             "To prevent document layout density from skewing results, an Otsu-partitioned intensity difference "
@@ -120,7 +124,8 @@ FACTOR_INFO = {
 
     "stroke_width_score": {
         "display_name": "Stroke Width Score",
-        "owner": "Vivek",
+        "owner": "REST Service",
+        "score_source": "REST Microservice (Port 8001)",
         "definition": (
             "Stroke width evaluates the physical thickness of text lines relative to character height "
             "(ratio R = W_stroke / H_char). Evaluating relative proportions rather than fixed pixel counts "
@@ -152,7 +157,8 @@ FACTOR_INFO = {
 
     "text_density_score": {
         "display_name": "Text Density Score",
-        "owner": "Vivek",
+        "owner": "REST Service",
+        "score_source": "REST Microservice (Port 8001)",
         "definition": (
             "Text density measures the proportion of image pixels occupied by dark foreground text ink "
             "versus the total document surface area. It evaluates page layout utilization and content distribution."
@@ -177,7 +183,8 @@ FACTOR_INFO = {
 
     "matra_continuity_score": {
         "display_name": "Matra Continuity Score",
-        "owner": "Krish",
+        "owner": "REST Service",
+        "score_source": "REST Microservice (Port 8002)",
         "definition": (
             "In Devanagari script, characters in a word hang from a continuous horizontal headline "
             "known as the Shirorekha (शिरोरेखा). The Matra Continuity Score evaluates the continuity of this "
@@ -190,9 +197,9 @@ FACTOR_INFO = {
         ),
         "formula": (
             "Word-Span Shirorekha & Modifier Method:\n"
-            "1. Detect horizontal text bands via row projection; merge adjacent bands within 15px to preserve unified line structure.\n"
-            "2. Locate Shirorekha peak projection row in the upper 15%–45% zone of each line.\n"
-            "3. Identify word columns via character body projection in the middle zone.\n"
+            "1. Detect horizontal text bands via row projection and merge nearby bands to preserve line structure.\n"
+            "2. Locate the Shirorekha peak projection row in the upper portion of each line.\n"
+            "3. Measure headline continuity within OCR word boxes, excluding numeric tokens; use body projection only when OCR boxes are unavailable.\n"
             "4. Compute Shirorekha coverage across words and unbroken run length factor:\n"
             "   run_factor = min(1.0, mean_run / 18.0)\n"
             "   SCS = clamp(coverage × 60.0 × run_factor + min(40.0, mean_run × 1.5), 0, 100)\n"
@@ -208,7 +215,8 @@ FACTOR_INFO = {
 
     "zone_integrity_score": {
         "display_name": "Zone Integrity Score",
-        "owner": "Krish",
+        "owner": "REST Service",
+        "score_source": "REST Microservice (Port 8002)",
         "definition": (
             "Devanagari text lines are structurally partitioned into vertical zones:\n"
             "• Upper Zone (0%–22%): ascenders and vowel signs (े, ै, ो, ौ, ं, ँ).\n"
@@ -242,7 +250,8 @@ FACTOR_INFO = {
 
     "connected_component_stability_score": {
         "display_name": "Connected Component Stability Score",
-        "owner": "Tanusha",
+        "owner": "REST Service",
+        "score_source": "REST Microservice (Port 9001)",
         "definition": (
             "A connected component represents a contiguous cluster of foreground pixels — typically "
             "a character, conjunct, or modifier. CC Stability measures the size consistency of these components "
@@ -269,7 +278,8 @@ FACTOR_INFO = {
 
     "skew_penalty_score": {
         "display_name": "Skew Penalty Score",
-        "owner": "Tanusha",
+        "owner": "REST Service",
+        "score_source": "REST Microservice (Port 9001)",
         "definition": (
             "Skew represents the rotational tilt angle of text baselines and headlines relative to the horizontal axis. "
             "Evaluation uses the Hough Line Transform to detect actual linear text baseline orientations."
